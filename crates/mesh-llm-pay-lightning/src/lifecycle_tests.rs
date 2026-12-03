@@ -351,3 +351,95 @@ fn bounded_map_evicts_oldest_entry_instead_of_clearing_live_entries() {
     assert!(map.contains_key("k1"), "live entries must survive eviction");
     assert_eq!(map.get("newest"), Some(&super::OPEN_LIMIT));
 }
+
+fn drain(events: &mut mpsc::Receiver<Event>) -> Vec<Event> {
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+fn deposit() -> Option<(Invoice, Option<Transaction>)> {
+    Some((invoice(3), Some(payment(PaymentStatus::Succeeded))))
+}
+
+/// The seller may ready a paid deposit, and the buyer dispatch it, before the
+/// buyer's wallet call returns and `payer_admitted` runs. The events wait for
+/// the admission and are published then, in phase order, on the first
+/// exchange (evidence-network/loop#567).
+#[tokio::test]
+async fn a_dispatch_before_the_admission_is_published_when_it_is_recorded() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_dispatched("private-recovery", "exchange");
+    lifecycle.payer_dispatched("private-recovery", "another-exchange");
+    assert!(
+        drain(&mut events).is_empty(),
+        "nothing before the admission"
+    );
+    lifecycle.payer_admitted(&terms(), 100, deposit());
+    let early = drain(&mut events);
+    assert_eq!(
+        early.iter().map(|e| e.phase).collect::<Vec<_>>(),
+        [
+            "terms_accepted",
+            "input_invoice_issued",
+            "input_settlement_observed"
+        ]
+    );
+    // A replayed admission or dispatch adds nothing once the exchange is bound.
+    lifecycle.payer_admitted(&terms(), 100, deposit());
+    lifecycle.payer_dispatched("private-recovery", "another-exchange");
+    assert!(drain(&mut events).is_empty());
+    lifecycle.payer_settled("private-recovery", Some(&invoice(7)), None, 9);
+    let settled = drain(&mut events);
+    assert_eq!(
+        settled.iter().map(|e| e.phase).collect::<Vec<_>>(),
+        ["output_invoice_issued", "final_accounted"]
+    );
+    assert!(
+        early
+            .iter()
+            .chain(&settled)
+            .all(|e| e.exchange_id == "exchange" && e.role == Role::Payer)
+    );
+}
+
+/// A settlement that also arrives before the admission is held and published
+/// after the deposit events.
+#[tokio::test]
+async fn a_settlement_before_the_admission_follows_its_deposit_events() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_dispatched("private-recovery", "exchange");
+    lifecycle.payer_settled("private-recovery", Some(&invoice(7)), None, 9);
+    assert!(drain(&mut events).is_empty());
+    lifecycle.payer_admitted(&terms(), 100, None);
+    assert_eq!(
+        drain(&mut events)
+            .iter()
+            .map(|e| (e.phase, e.exchange_id.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("terms_accepted", "exchange"),
+            ("output_invoice_issued", "exchange"),
+            ("final_accounted", "exchange")
+        ]
+    );
+    lifecycle.payer_settled("private-recovery", Some(&invoice(7)), None, 9);
+    assert!(
+        drain(&mut events).is_empty(),
+        "a settlement is published once"
+    );
+}
+
+/// An admission closed without usage publishes nothing, whichever of its
+/// callbacks arrives after the abandonment.
+#[tokio::test]
+async fn an_abandoned_admission_stays_closed() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_dispatched("private-recovery", "exchange");
+    lifecycle.abandoned("private-recovery");
+    lifecycle.payer_admitted(&terms(), 100, deposit());
+    lifecycle.payer_dispatched("private-recovery", "exchange");
+    lifecycle.payer_settled("private-recovery", None, None, 1);
+    assert!(drain(&mut events).is_empty());
+}

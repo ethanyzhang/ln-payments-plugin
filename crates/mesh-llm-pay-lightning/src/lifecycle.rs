@@ -406,6 +406,39 @@ struct PayerAdmission {
     deposit: Option<(Invoice, Option<Transaction>)>,
 }
 
+/// The seller's final settlement as the payer checked it, held when it
+/// arrives before the payer's admission is recorded.
+#[derive(Clone)]
+struct PayerSettlement {
+    invoice: Option<Invoice>,
+    payment: Option<Transaction>,
+    bill_msat: u64,
+}
+
+/// A buyer admission dispatched before `payer_admitted` recorded it: the
+/// seller readies a paid deposit from its receipt sweep as soon as its wallet
+/// sees the payment, so the buyer can dispatch while its own wallet call has
+/// not returned. Holds the exchange it was spent on, and the settlement if
+/// that also came first.
+struct EarlyDispatch {
+    exchange_id: String,
+    settled: Option<PayerSettlement>,
+}
+
+/// The payer side's evidence, under one lock so admission, dispatch,
+/// settlement and abandonment hand over atomically whatever order they
+/// arrive in, and each exchange's events are queued in phase order. Lock
+/// order: `payer`, then `open`.
+#[derive(Default)]
+struct PayerState {
+    /// Admissions recorded and waiting for the exchange they are spent on.
+    admitted: BoundedMap<PayerAdmission>,
+    /// Admissions dispatched before they were recorded.
+    early: BoundedMap<EarlyDispatch>,
+    /// Admissions closed without usage; a late callback for one is ignored.
+    closed: BoundedMap<()>,
+}
+
 /// A seller deposit received before the exchange that spends it.
 #[derive(Clone)]
 struct ProviderDeposit {
@@ -444,6 +477,10 @@ impl<V> BoundedMap<V> {
         self.map.get(key)
     }
 
+    fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        self.map.get_mut(key)
+    }
+
     fn contains_key(&self, key: &str) -> bool {
         self.map.contains_key(key)
     }
@@ -462,7 +499,7 @@ impl<V> BoundedMap<V> {
 #[derive(Default)]
 pub struct Lifecycle {
     sender: OnceLock<mpsc::Sender<Event>>,
-    payer: Mutex<BoundedMap<PayerAdmission>>,
+    payer: Mutex<PayerState>,
     provider: Mutex<BoundedMap<ProviderDeposit>>,
     /// Admission ID to its observed exchange, until its final settlement.
     open: Mutex<BoundedMap<Exchange>>,
@@ -478,6 +515,32 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn bounded_insert<V>(map: &Mutex<BoundedMap<V>>, key: &str, value: V) {
     lock_unpoisoned(map).insert(key, value);
+}
+
+/// The payer's events when its admission is spent on `exchange`: the terms,
+/// then any deposit invoice and its settlement.
+fn dispatched_events(exchange: &Exchange, admission: &PayerAdmission) -> Vec<Option<Event>> {
+    let mut events = vec![exchange.accepted(admission.cap)];
+    if let Some((invoice, payment)) = &admission.deposit {
+        events.push(exchange.invoice(0, invoice));
+        events.extend(payment.iter().map(|payment| exchange.settled(0, payment)));
+    }
+    events
+}
+
+/// The payer's events for the seller's checked settlement.
+fn settled_events(exchange: &Exchange, settled: &PayerSettlement) -> [Option<Event>; 3] {
+    [
+        settled
+            .invoice
+            .as_ref()
+            .and_then(|invoice| exchange.invoice(1, invoice)),
+        settled
+            .payment
+            .as_ref()
+            .and_then(|payment| exchange.settled(1, payment)),
+        exchange.final_amount(settled.bill_msat),
+    ]
 }
 
 impl Lifecycle {
@@ -560,42 +623,74 @@ impl Lifecycle {
     }
 
     /// Payer: an admission was accepted and its deposit (if any) submitted.
+    /// If it was already dispatched, its events are published now.
     pub fn payer_admitted(
         &self,
         terms: &AdmissionTerms,
         cap: u64,
         deposit: Option<(Invoice, Option<Transaction>)>,
     ) {
-        bounded_insert(
-            &self.payer,
-            &terms.id,
-            PayerAdmission {
-                terms: terms.clone(),
-                cap,
-                deposit,
+        let admission = PayerAdmission {
+            terms: terms.clone(),
+            cap,
+            deposit,
+        };
+        let mut payer = lock_unpoisoned(&self.payer);
+        if payer.closed.contains_key(&terms.id) {
+            return;
+        }
+        if let Some(early) = payer.early.remove(&terms.id) {
+            let Some(exchange) = Exchange::new(Role::Payer, &early.exchange_id, terms) else {
+                return;
+            };
+            let mut events = dispatched_events(&exchange, &admission);
+            match &early.settled {
+                Some(settled) => events.extend(settled_events(&exchange, settled)),
+                None => lock_unpoisoned(&self.open).insert(&terms.id, exchange),
+            }
+            self.emit(events);
+            return;
+        }
+        // A replayed admission whose exchange is already observed adds nothing.
+        if lock_unpoisoned(&self.open).contains_key(&terms.id) {
+            return;
+        }
+        payer.admitted.insert(&terms.id, admission);
+    }
+
+    /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
+    /// OpenAI exchange. Emits what was observed before the exchange existed;
+    /// an admission not yet recorded is published when `payer_admitted` runs.
+    /// The first exchange an admission is spent on is the one it keeps.
+    pub fn payer_dispatched(&self, id: &str, exchange_id: &str) {
+        let mut payer = lock_unpoisoned(&self.payer);
+        if payer.closed.contains_key(id) {
+            return;
+        }
+        if let Some(admission) = payer.admitted.remove(id) {
+            let Some(exchange) = Exchange::new(Role::Payer, exchange_id, &admission.terms) else {
+                return;
+            };
+            // Queued before `open` holds the exchange, under the payer lock, so
+            // a settlement's events can only follow these.
+            self.emit(dispatched_events(&exchange, &admission));
+            lock_unpoisoned(&self.open).insert(id, exchange);
+            return;
+        }
+        if payer.early.contains_key(id) || lock_unpoisoned(&self.open).contains_key(id) {
+            return;
+        }
+        payer.early.insert(
+            id,
+            EarlyDispatch {
+                exchange_id: exchange_id.into(),
+                settled: None,
             },
         );
     }
 
-    /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
-    /// OpenAI exchange. Emits what was observed before the exchange existed.
-    pub fn payer_dispatched(&self, id: &str, exchange_id: &str) {
-        let Some(admission) = lock_unpoisoned(&self.payer).remove(id) else {
-            return;
-        };
-        let Some(exchange) = Exchange::new(Role::Payer, exchange_id, &admission.terms) else {
-            return;
-        };
-        let mut events = vec![exchange.accepted(admission.cap)];
-        if let Some((invoice, payment)) = &admission.deposit {
-            events.push(exchange.invoice(0, invoice));
-            events.extend(payment.iter().map(|payment| exchange.settled(0, payment)));
-        }
-        self.emit(events);
-        bounded_insert(&self.open, id, exchange);
-    }
-
     /// Payer: the seller's settlement for `id` was checked and any final paid.
+    /// Held until `payer_admitted` when the admission is not yet recorded.
     pub fn payer_settled(
         &self,
         id: &str,
@@ -603,14 +698,21 @@ impl Lifecycle {
         payment: Option<&Transaction>,
         bill_msat: u64,
     ) {
-        let Some(exchange) = lock_unpoisoned(&self.open).remove(id) else {
-            return;
+        let settled = PayerSettlement {
+            invoice: invoice.cloned(),
+            payment: payment.cloned(),
+            bill_msat,
         };
-        self.emit([
-            invoice.and_then(|invoice| exchange.invoice(1, invoice)),
-            payment.and_then(|payment| exchange.settled(1, payment)),
-            exchange.final_amount(bill_msat),
-        ]);
+        let mut payer = lock_unpoisoned(&self.payer);
+        if let Some(exchange) = lock_unpoisoned(&self.open).remove(id) {
+            self.emit(settled_events(&exchange, &settled));
+            return;
+        }
+        if let Some(early) = payer.early.get_mut(id)
+            && early.settled.is_none()
+        {
+            early.settled = Some(settled);
+        }
     }
 
     /// Provider: the deposit for `id` settled in the receiving wallet.
@@ -672,8 +774,12 @@ impl Lifecycle {
 
     /// Either side: `id` closed without usage; nothing more is observed.
     pub fn abandoned(&self, id: &str) {
+        let mut payer = lock_unpoisoned(&self.payer);
+        payer.admitted.remove(id);
+        payer.early.remove(id);
+        payer.closed.insert(id, ());
         lock_unpoisoned(&self.open).remove(id);
-        lock_unpoisoned(&self.payer).remove(id);
+        drop(payer);
         lock_unpoisoned(&self.provider).remove(id);
     }
 

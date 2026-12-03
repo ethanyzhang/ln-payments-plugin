@@ -23,6 +23,10 @@ struct Network {
     fail_next_pay: std::sync::atomic::AtomicBool,
     /// The receive fee the fixture's seller wallet deducts from each payment.
     receive_fee: std::sync::atomic::AtomicU64,
+    /// Holds the next `pay` after the payee's wallet has received it: notifies
+    /// the first, then waits on the second, as a payer's wallet call that
+    /// returns after the payee already sees the payment.
+    pay_hold: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 struct Wallet(Arc<Network>, bool);
 /// The fixture's dummy preimage for invoice `number`; never a real secret.
@@ -114,6 +118,11 @@ impl WalletProvider for Wallet {
             .lock()
             .unwrap()
             .insert(invoice.payment_hash.clone(), incoming);
+        let hold = self.0.pay_hold.lock().unwrap().take();
+        if let Some((received, release)) = hold {
+            received.notify_one();
+            release.notified().await;
+        }
         Ok(payment)
     }
     async fn lookup(&self, hash: &str) -> Result<Option<Transaction>> {
@@ -1251,6 +1260,105 @@ async fn both_sides_publish_lifecycle_events_joined_on_their_exchange() {
                 && e.role == crate::lifecycle::Role::Provider)
     );
     assert_eq!(seller[2].tokens, Some(1000));
+}
+
+/// The seller's receipt sweep readies a paid deposit as soon as its wallet sees
+/// it, so the buyer can dispatch the request before its own wallet call has
+/// returned and `payer_admitted` has run. The payer still publishes every
+/// lifecycle event, in order, joined on its exchange (evidence-network/loop#567).
+#[tokio::test]
+async fn payer_events_survive_a_dispatch_before_the_deposit_payment_returns() {
+    let f = Fixture::new();
+    let mut buyer_events = f.buyer.lifecycle.capture();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *f.network.pay_hold.lock().unwrap() = Some((received.clone(), release.clone()));
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { terms, .. } = &admission else {
+        panic!("expected admission");
+    };
+    let id = terms.id.clone();
+    let accept = f.buyer.channel("seller", admission);
+    let dispatch_first = async {
+        received.notified().await;
+        let replies = f.seller.refresh_receipts().await.unwrap();
+        assert!(matches!(
+            &replies[..],
+            [(peer, Message::Ready { id: ready })] if peer == "buyer" && ready == &id
+        ));
+        for (_, reply) in replies {
+            f.buyer.channel("seller", reply).await.unwrap();
+        }
+        let decision = f
+            .buyer
+            .buyer_wait(
+                "seller",
+                "model",
+                Some("buyer-exchange"),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_ne!(decision.decision, Decision::Deny);
+        assert!(
+            f.buyer.service.ledger.is_metered_dispatched(&id).unwrap(),
+            "dispatched while the deposit payment is still in flight"
+        );
+        release.notify_one();
+    };
+    let (paid, ()) = tokio::join!(accept, dispatch_first);
+    for message in paid.unwrap() {
+        for reply in f.seller.channel("buyer", message).await.unwrap() {
+            f.buyer.channel("seller", reply).await.unwrap();
+        }
+    }
+    assert_eq!(
+        f.seller
+            .gate(&gate("seller-exchange", "buyer"))
+            .unwrap()
+            .decision,
+        Decision::Allow
+    );
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "seller-exchange",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let paid = f
+        .buyer
+        .channel("seller", settlement)
+        .await
+        .unwrap()
+        .remove(0);
+    f.seller.channel("buyer", paid).await.unwrap();
+
+    let buyer = std::iter::from_fn(|| buyer_events.try_recv().ok()).collect::<Vec<_>>();
+    let phases: Vec<_> = buyer.iter().map(|e| e.phase).collect();
+    assert_eq!(
+        phases,
+        [
+            "terms_accepted",
+            "input_invoice_issued",
+            "input_settlement_observed",
+            "output_invoice_issued",
+            "output_settlement_observed",
+            "final_accounted"
+        ]
+    );
+    assert!(
+        buyer
+            .iter()
+            .all(|e| e.exchange_id == "buyer-exchange" && e.role == crate::lifecycle::Role::Payer)
+    );
 }
 
 /// Exhaust today's budget the way the live repro did: cap it at what is spent.
