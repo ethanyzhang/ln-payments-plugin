@@ -1285,7 +1285,10 @@ async fn payer_events_survive_a_dispatch_before_the_deposit_payment_returns() {
     let id = terms.id.clone();
     let accept = f.buyer.channel("seller", admission);
     let dispatch_first = async {
-        received.notified().await;
+        // Bounded: an admission that fails before paying never notifies.
+        tokio::time::timeout(std::time::Duration::from_secs(5), received.notified())
+            .await
+            .expect("the buyer's deposit payment reached the seller's wallet");
         let replies = f.seller.refresh_receipts().await.unwrap();
         assert!(matches!(
             &replies[..],

@@ -427,16 +427,19 @@ struct EarlyDispatch {
 
 /// The payer side's evidence, under one lock so admission, dispatch,
 /// settlement and abandonment hand over atomically whatever order they
-/// arrive in, and each exchange's events are queued in phase order. Lock
-/// order: `payer`, then `open`.
+/// arrive in, and each exchange's events are queued in phase order. Kept
+/// apart from the provider side's, whose admission IDs are another ledger's.
 #[derive(Default)]
 struct PayerState {
     /// Admissions recorded and waiting for the exchange they are spent on.
     admitted: BoundedMap<PayerAdmission>,
     /// Admissions dispatched before they were recorded.
     early: BoundedMap<EarlyDispatch>,
-    /// Admissions closed without usage; a late callback for one is ignored.
-    closed: BoundedMap<()>,
+    /// Admission ID to its observed exchange, until its final settlement.
+    bound: BoundedMap<Exchange>,
+    /// Admissions settled or abandoned; a late or replayed callback for one
+    /// is ignored.
+    finished: BoundedMap<()>,
 }
 
 /// A seller deposit received before the exchange that spends it.
@@ -501,7 +504,8 @@ pub struct Lifecycle {
     sender: OnceLock<mpsc::Sender<Event>>,
     payer: Mutex<PayerState>,
     provider: Mutex<BoundedMap<ProviderDeposit>>,
-    /// Admission ID to its observed exchange, until its final settlement.
+    /// Provider: admission ID to its serving exchange, until its final
+    /// settlement.
     open: Mutex<BoundedMap<Exchange>>,
     /// Events dropped because the queue was full or closed.
     dropped: Arc<AtomicU64>,
@@ -636,7 +640,8 @@ impl Lifecycle {
             deposit,
         };
         let mut payer = lock_unpoisoned(&self.payer);
-        if payer.closed.contains_key(&terms.id) {
+        // A replayed admission whose exchange is already observed adds nothing.
+        if payer.finished.contains_key(&terms.id) || payer.bound.contains_key(&terms.id) {
             return;
         }
         if let Some(early) = payer.early.remove(&terms.id) {
@@ -645,14 +650,13 @@ impl Lifecycle {
             };
             let mut events = dispatched_events(&exchange, &admission);
             match &early.settled {
-                Some(settled) => events.extend(settled_events(&exchange, settled)),
-                None => lock_unpoisoned(&self.open).insert(&terms.id, exchange),
+                Some(settled) => {
+                    events.extend(settled_events(&exchange, settled));
+                    payer.finished.insert(&terms.id, ());
+                }
+                None => payer.bound.insert(&terms.id, exchange),
             }
             self.emit(events);
-            return;
-        }
-        // A replayed admission whose exchange is already observed adds nothing.
-        if lock_unpoisoned(&self.open).contains_key(&terms.id) {
             return;
         }
         payer.admitted.insert(&terms.id, admission);
@@ -664,20 +668,20 @@ impl Lifecycle {
     /// The first exchange an admission is spent on is the one it keeps.
     pub fn payer_dispatched(&self, id: &str, exchange_id: &str) {
         let mut payer = lock_unpoisoned(&self.payer);
-        if payer.closed.contains_key(id) {
+        if payer.finished.contains_key(id)
+            || payer.bound.contains_key(id)
+            || payer.early.contains_key(id)
+        {
             return;
         }
         if let Some(admission) = payer.admitted.remove(id) {
             let Some(exchange) = Exchange::new(Role::Payer, exchange_id, &admission.terms) else {
                 return;
             };
-            // Queued before `open` holds the exchange, under the payer lock, so
-            // a settlement's events can only follow these.
+            // Queued under the payer lock, so a settlement's events can only
+            // follow these.
             self.emit(dispatched_events(&exchange, &admission));
-            lock_unpoisoned(&self.open).insert(id, exchange);
-            return;
-        }
-        if payer.early.contains_key(id) || lock_unpoisoned(&self.open).contains_key(id) {
+            payer.bound.insert(id, exchange);
             return;
         }
         payer.early.insert(
@@ -704,8 +708,9 @@ impl Lifecycle {
             bill_msat,
         };
         let mut payer = lock_unpoisoned(&self.payer);
-        if let Some(exchange) = lock_unpoisoned(&self.open).remove(id) {
+        if let Some(exchange) = payer.bound.remove(id) {
             self.emit(settled_events(&exchange, &settled));
+            payer.finished.insert(id, ());
             return;
         }
         if let Some(early) = payer.early.get_mut(id)
@@ -772,14 +777,18 @@ impl Lifecycle {
         self.emit([exchange.received(1, invoice, &settled)]);
     }
 
-    /// Either side: `id` closed without usage; nothing more is observed.
-    pub fn abandoned(&self, id: &str) {
+    /// Payer: `id` closed without usage; nothing more is observed for it.
+    pub fn payer_abandoned(&self, id: &str) {
         let mut payer = lock_unpoisoned(&self.payer);
         payer.admitted.remove(id);
         payer.early.remove(id);
-        payer.closed.insert(id, ());
+        payer.bound.remove(id);
+        payer.finished.insert(id, ());
+    }
+
+    /// Provider: `id` closed without usage; nothing more is observed for it.
+    pub fn provider_abandoned(&self, id: &str) {
         lock_unpoisoned(&self.open).remove(id);
-        drop(payer);
         lock_unpoisoned(&self.provider).remove(id);
     }
 
