@@ -484,7 +484,8 @@ async fn buyer_dispatch(
         "selected model name is too long"
     );
     let deadline = std::time::Duration::from_secs(28);
-    let until = tokio::time::Instant::now() + deadline;
+    let asked = tokio::time::Instant::now();
+    let until = asked + deadline;
     tokio::time::timeout_at(until, async {
         for message in engine.peer_up_for(peer, Some(model)).await? {
             if let Err(error) = send(context, peer, &message).await {
@@ -498,7 +499,12 @@ async fn buyer_dispatch(
     .context("seller handshake deadline exceeded")??;
     let exchange = event["exchange_id"].as_str();
     let remaining = until.saturating_duration_since(tokio::time::Instant::now());
-    engine.buyer_wait(peer, model, exchange, remaining).await
+    let attempt = event["attempt"]
+        .as_u64()
+        .and_then(|attempt| u32::try_from(attempt).ok());
+    engine
+        .buyer_wait_for(peer, model, exchange, attempt, asked, remaining)
+        .await
 }
 
 pub(crate) fn observe_receipts(
@@ -625,7 +631,8 @@ fn message_lane(body: &Message) -> DispatchLane {
         Message::Hello { .. }
         | Message::Ready { .. }
         | Message::DepositFailed { .. }
-        | Message::Unpriced { .. } => DispatchLane::Inline,
+        | Message::Unpriced { .. }
+        | Message::Refused { .. } => DispatchLane::Inline,
     }
 }
 

@@ -200,6 +200,16 @@ impl Ledger {
         Ok(changed == 1)
     }
 
+    /// Whether `request_id`'s deposit invoice was retired unpaid, so nothing
+    /// can pay it any more.
+    pub fn metered_deposit_retired(&self, request_id: &str) -> Result<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metered_invoices WHERE request_id=?1 AND kind='deposit' AND state='forgiven')",
+            [request_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Record an invoice paid. Applies to unpaid and forgiven invoices alike:
     /// a receipt that still turns up is a fact, not debt. Returns the
     /// receipt when the hash names a metered invoice.

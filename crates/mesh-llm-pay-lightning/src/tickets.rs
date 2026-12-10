@@ -91,14 +91,22 @@ impl Tickets {
             .optional()?
             .flatten())
     }
-    /// Drop an admission whose deposit the buyer reports failed. A ticket
+    /// Quoted tickets for `(peer, model)` that are neither paid nor consumed,
+    /// with their admission messages.
+    pub fn unready(&self, peer: &str, model: &str) -> Result<Vec<(String, String)>> {
+        let db = self.lock();
+        let mut statement = db.prepare("SELECT id,admission FROM tickets WHERE peer=?1 AND model=?2 AND ready=0 AND exchange IS NULL AND admission IS NOT NULL ORDER BY rowid")?;
+        let rows = statement.query_map(params![peer, model], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    /// Drop an unpaid admission, and say whether it was there to drop. A ticket
     /// that is ready or consumed was paid and is never discarded.
-    pub fn discard_unpaid(&self, id: &str, peer: &str) -> Result<()> {
-        self.lock().execute(
+    pub fn discard_unpaid(&self, id: &str, peer: &str) -> Result<bool> {
+        let changed = self.lock().execute(
             "DELETE FROM tickets WHERE id=?1 AND peer=?2 AND ready=0 AND exchange IS NULL",
             params![id, peer],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
     pub fn outstanding(&self, peer: &str, model: &str) -> Result<bool> {
         Ok(self.lock().query_row(

@@ -541,6 +541,13 @@ refuses admission when the pricing in the `Request` differs from its current
 configuration for that model, so a price change takes effect at the next
 request a payer makes after it has seen the new advertisement.
 
+`pay-lightning` also quotes ahead of requests. After a price change, an unpaid
+quote with no deposit is replaced at the next quote. One with a deposit is
+replaced only once that deposit can no longer be paid: its invoice (60 seconds)
+has expired, five more minutes have passed and the seller's wallet shows it
+unpaid. Until then the buyer is still offered the old terms. A paid ticket
+keeps the terms it was paid under.
+
 A seller sells under the name it shows on the mesh. Offers are advertised under
 the priced name (often the runtime ID, e.g. `local-gguf/sha256-…`) and buyers
 address the model by its public ID; the seller resolves the requested name to
@@ -694,11 +701,10 @@ inference, but does not cancel settlement for already-admitted requests. Manual
 per-inference approval is not supported. Provider/model approvals and price
 browsing are separate future features.
 
-Requests may still include `mesh_payment` to **restrict** the profile for that
-request (for example `{"mode":"free_only"}`). This is not an opt-in or a stored
-setting: requests cannot enable paid use under free-only policy or expand the
-budget. The field is stripped before backend or remote forwarding. Existing
-remote-ingress restrictions remain authoritative.
+`mesh_payment` is part of the `payments.v1` contract, but nothing applies it
+today: a request's `mesh_payment` neither restricts nor expands the spending
+profile. The policy alone decides what is paid. Existing remote-ingress
+restrictions remain authoritative.
 
 Routing prefers local inference, eligible paid peers, then free peers. Paid peers
 are ranked by maximum output cost for the exact model, input rate breaking ties.
@@ -1022,6 +1028,29 @@ doesn't identify the payer, so anything that accepts a preimage alone as proof
 of purchase accepts it from whoever holds it. A subscriber should not disclose
 it beyond the exchange's counterparty, which already has it. Payment hashes
 are linkable metadata, and fee amounts can hint at which wallet a node uses.
+
+### Attempts, unresolved payments and refusals (`pay-lightning`)
+
+Payer events also carry `target_peer_id` (the seller) and, when the host names
+one, `attempt`, from the `backend_selected` that spent the admission. Retries of
+one exchange share `exchange_id` and differ in these two.
+
+A pay call that does not succeed publishes `input_settlement_unresolved` or
+`output_settlement_unresolved` (`payer_asserted`) with `segment`,
+`payment_hash`, the invoice's `amount_msat` and `outcome`: `uncertain`
+(submitted, no final answer), `failed` (the wallet said so) or `abandoned` (the
+seller closed the exchange before the deposit's pay call returned). A payment
+that was never submitted publishes nothing, and so does a deposit that no
+exchange was spent on. A final that settles later still publishes
+`output_settlement_observed`.
+
+When a seller declines to quote the request being dispatched, the payer
+publishes one `refused` event with `reason`: `protocol_version`, `debt_blocked`
+or `admission_refused`. It carries no terms, amounts or invoices, and the
+request gets the same 402 as before, without the wait. A seller that says
+nothing publishes no `refused` event.
+
+Consumers must skip phases they do not know.
 
 ## Provider-side evidence hooks
 

@@ -10,7 +10,7 @@ use mesh_llm_wallet::{
     invoice::Invoice,
     provider::{PaymentStatus, Transaction},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -58,10 +58,41 @@ impl Role {
     }
 }
 
+/// How a segment's pay call ended when it did not succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Submitted, with no final answer from the wallet.
+    Uncertain,
+    /// The wallet reported the payment failed.
+    Failed,
+    /// The exchange ended before the pay call returned.
+    Abandoned,
+}
+
+/// Why a seller refused to quote, as a bounded token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    ProtocolVersion,
+    DebtBlocked,
+    AdmissionRefused,
+}
+
+/// The host's dispatch of an exchange that a payer's admission is spent on.
+/// Retries of one exchange differ only here.
+#[derive(Clone, Debug, Default)]
+pub struct Dispatch {
+    pub target_peer_id: Option<String>,
+    pub attempt: Option<u32>,
+}
+
 #[derive(Clone, Serialize)]
 pub struct Event {
     pub exchange_id: String,
     pub event_ref: String,
+    /// Absent on `refused`, which has no accepted terms.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub terms_digest: String,
     pub role: Role,
     pub phase: &'static str,
@@ -89,6 +120,17 @@ pub struct Event {
     pub output_msat_per_million: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_discount_percent: Option<u8>,
+    /// Payer side: the host's dispatch the admission was spent on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_peer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// On `*_settlement_unresolved` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
+    /// On `refused` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Refusal>,
 }
 
 /// Like a derived `Debug`, but `preimage` prints as `<redacted>`: it is bearer
@@ -114,6 +156,10 @@ impl std::fmt::Debug for Event {
             input_msat_per_million,
             output_msat_per_million,
             cache_discount_percent,
+            target_peer_id,
+            attempt,
+            outcome,
+            reason,
         } = self;
         f.debug_struct("Event")
             .field("exchange_id", exchange_id)
@@ -134,6 +180,10 @@ impl std::fmt::Debug for Event {
             .field("input_msat_per_million", input_msat_per_million)
             .field("output_msat_per_million", output_msat_per_million)
             .field("cache_discount_percent", cache_discount_percent)
+            .field("target_peer_id", target_peer_id)
+            .field("attempt", attempt)
+            .field("outcome", outcome)
+            .field("reason", reason)
             .finish()
     }
 }
@@ -147,6 +197,10 @@ pub struct Exchange {
     role: Role,
     model: String,
     pricing: Pricing,
+    dispatch: Dispatch,
+    /// The final's unresolved outcome already published, so a repeated
+    /// settlement does not publish it again.
+    final_unresolved: Option<Outcome>,
 }
 
 impl Exchange {
@@ -157,7 +211,34 @@ impl Exchange {
             role,
             model: terms.model.clone(),
             pricing: terms.pricing.clone(),
+            dispatch: Dispatch::default(),
+            final_unresolved: None,
         })
+    }
+
+    pub fn dispatched_to(mut self, dispatch: Dispatch) -> Self {
+        self.dispatch = dispatch;
+        self
+    }
+
+    /// Payer side: `segment`'s pay call ended without succeeding. Carries no
+    /// amount beyond the invoice's.
+    pub fn unresolved(&self, segment: u32, invoice: &Invoice, outcome: Outcome) -> Option<Event> {
+        self.event(
+            if segment == 0 {
+                "input_settlement_unresolved"
+            } else {
+                "output_settlement_unresolved"
+            },
+            "payer_asserted",
+            Some(segment),
+            Some(invoice.payment_hash.clone()),
+            invoice.amount_msat.unwrap_or(0),
+            Extra {
+                outcome: Some(outcome),
+                ..Extra::default()
+            },
+        )
     }
 
     /// Terms accepted by this side; `cap` is the payer's local spending cap.
@@ -229,6 +310,7 @@ impl Exchange {
                 credited_msat: settled.credited_msat,
                 fee_msat: settled.fee_msat,
                 preimage: settled.preimage.clone(),
+                outcome: None,
             },
         )
     }
@@ -310,6 +392,10 @@ impl Exchange {
             output_msat_per_million: extra.terms.then_some(self.pricing.output_msat_per_million),
             cache_discount_percent: (extra.terms && self.pricing.cache_discount_percent != 0)
                 .then_some(self.pricing.cache_discount_percent),
+            target_peer_id: self.dispatch.target_peer_id.clone(),
+            attempt: self.dispatch.attempt,
+            outcome: extra.outcome,
+            reason: None,
         };
         event.event_ref = digest(&serde_json::to_value(&event).ok()?)?;
         Some(event)
@@ -324,6 +410,37 @@ struct Extra {
     credited_msat: Option<u64>,
     fee_msat: Option<u64>,
     preimage: Option<String>,
+    outcome: Option<Outcome>,
+}
+
+/// A paid attempt refused before any terms were accepted.
+fn refused(exchange_id: &str, dispatch: Dispatch, reason: Refusal) -> Option<Event> {
+    let mut event = Event {
+        exchange_id: exchange_id.into(),
+        event_ref: String::new(),
+        terms_digest: String::new(),
+        role: Role::Payer,
+        phase: "refused",
+        source: "payer_asserted",
+        settlement: None,
+        segment: None,
+        payment_hash: None,
+        amount_msat: 0,
+        tokens: None,
+        credited_msat: None,
+        fee_msat: None,
+        preimage: None,
+        model: None,
+        input_msat_per_million: None,
+        output_msat_per_million: None,
+        cache_discount_percent: None,
+        target_peer_id: dispatch.target_peer_id,
+        attempt: dispatch.attempt,
+        outcome: None,
+        reason: Some(reason),
+    };
+    event.event_ref = digest(&serde_json::to_value(&event).ok()?)?;
+    Some(event)
 }
 
 /// The wallet's preimage for a settled payment, as lowercase hex, only when it
@@ -404,6 +521,8 @@ struct PayerAdmission {
     terms: AdmissionTerms,
     cap: u64,
     deposit: Option<(Invoice, Option<Transaction>)>,
+    /// Set when the deposit's pay call did not succeed.
+    unresolved: Option<Outcome>,
 }
 
 /// The seller's final settlement as the payer checked it, held when it
@@ -422,7 +541,9 @@ struct PayerSettlement {
 /// that also came first.
 struct EarlyDispatch {
     exchange_id: String,
+    dispatch: Dispatch,
     settled: Option<PayerSettlement>,
+    final_unresolved: Option<(Invoice, Outcome)>,
 }
 
 /// The payer side's evidence, under one lock so admission, dispatch,
@@ -431,6 +552,8 @@ struct EarlyDispatch {
 /// apart from the provider side's, whose admission IDs are another ledger's.
 #[derive(Default)]
 struct PayerState {
+    /// Admissions whose deposit pay call has not returned.
+    paying: BoundedMap<PayerAdmission>,
     /// Admissions recorded and waiting for the exchange they are spent on.
     admitted: BoundedMap<PayerAdmission>,
     /// Admissions dispatched before they were recorded.
@@ -522,12 +645,17 @@ fn bounded_insert<V>(map: &Mutex<BoundedMap<V>>, key: &str, value: V) {
 }
 
 /// The payer's events when its admission is spent on `exchange`: the terms,
-/// then any deposit invoice and its settlement.
+/// then any deposit invoice and its settlement or how it went unresolved.
 fn dispatched_events(exchange: &Exchange, admission: &PayerAdmission) -> Vec<Option<Event>> {
     let mut events = vec![exchange.accepted(admission.cap)];
     if let Some((invoice, payment)) = &admission.deposit {
         events.push(exchange.invoice(0, invoice));
         events.extend(payment.iter().map(|payment| exchange.settled(0, payment)));
+        events.extend(
+            admission
+                .unresolved
+                .map(|outcome| exchange.unresolved(0, invoice, outcome)),
+        );
     }
     events
 }
@@ -626,6 +754,28 @@ impl Lifecycle {
         }
     }
 
+    /// Payer: the deposit for `terms` is about to be paid.
+    pub fn payer_paying(&self, terms: &AdmissionTerms, cap: u64, invoice: &Invoice) {
+        let mut payer = lock_unpoisoned(&self.payer);
+        if payer.finished.contains_key(&terms.id) {
+            return;
+        }
+        payer.paying.insert(
+            &terms.id,
+            PayerAdmission {
+                terms: terms.clone(),
+                cap,
+                deposit: Some((invoice.clone(), None)),
+                unresolved: None,
+            },
+        );
+    }
+
+    /// Payer: the deposit for `id` was never submitted; nothing to observe.
+    pub fn payer_not_paid(&self, id: &str) {
+        lock_unpoisoned(&self.payer).paying.remove(id);
+    }
+
     /// Payer: an admission was accepted and its deposit (if any) submitted.
     /// If it was already dispatched, its events are published now.
     pub fn payer_admitted(
@@ -634,39 +784,69 @@ impl Lifecycle {
         cap: u64,
         deposit: Option<(Invoice, Option<Transaction>)>,
     ) {
-        let admission = PayerAdmission {
+        self.record_admission(PayerAdmission {
             terms: terms.clone(),
             cap,
             deposit,
-        };
+            unresolved: None,
+        });
+    }
+
+    /// Payer: the deposit's pay call ended without succeeding.
+    pub fn payer_deposit_unresolved(
+        &self,
+        terms: &AdmissionTerms,
+        cap: u64,
+        invoice: Invoice,
+        outcome: Outcome,
+    ) {
+        self.record_admission(PayerAdmission {
+            terms: terms.clone(),
+            cap,
+            deposit: Some((invoice, None)),
+            unresolved: Some(outcome),
+        });
+    }
+
+    fn record_admission(&self, admission: PayerAdmission) {
+        let id = admission.terms.id.clone();
         let mut payer = lock_unpoisoned(&self.payer);
+        payer.paying.remove(&id);
         // A replayed admission whose exchange is already observed adds nothing.
-        if payer.finished.contains_key(&terms.id) || payer.bound.contains_key(&terms.id) {
+        if payer.finished.contains_key(&id) || payer.bound.contains_key(&id) {
             return;
         }
-        if let Some(early) = payer.early.remove(&terms.id) {
-            let Some(exchange) = Exchange::new(Role::Payer, &early.exchange_id, terms) else {
+        if let Some(early) = payer.early.remove(&id) {
+            let Some(exchange) = Exchange::new(Role::Payer, &early.exchange_id, &admission.terms)
+            else {
                 return;
             };
+            let mut exchange = exchange.dispatched_to(early.dispatch);
             let mut events = dispatched_events(&exchange, &admission);
+            if let Some((invoice, outcome)) = &early.final_unresolved {
+                events.push(exchange.invoice(1, invoice));
+                events.push(exchange.unresolved(1, invoice, *outcome));
+                exchange.final_unresolved = Some(*outcome);
+            }
             match &early.settled {
                 Some(settled) => {
                     events.extend(settled_events(&exchange, settled));
-                    payer.finished.insert(&terms.id, ());
+                    payer.finished.insert(&id, ());
                 }
-                None => payer.bound.insert(&terms.id, exchange),
+                None => payer.bound.insert(&id, exchange),
             }
             self.emit(events);
             return;
         }
-        payer.admitted.insert(&terms.id, admission);
+        payer.admitted.insert(&id, admission);
     }
 
     /// Payer: admission `id` is spent on `exchange_id`, the buyer's own
-    /// OpenAI exchange. Emits what was observed before the exchange existed;
-    /// an admission not yet recorded is published when `payer_admitted` runs.
-    /// The first exchange an admission is spent on is the one it keeps.
-    pub fn payer_dispatched(&self, id: &str, exchange_id: &str) {
+    /// OpenAI exchange, by `dispatch`. Emits what was observed before the
+    /// exchange existed; an admission not yet recorded is published when
+    /// `payer_admitted` runs. The first exchange an admission is spent on is
+    /// the one it keeps.
+    pub fn payer_dispatched(&self, id: &str, exchange_id: &str, dispatch: Dispatch) {
         let mut payer = lock_unpoisoned(&self.payer);
         if payer.finished.contains_key(id)
             || payer.bound.contains_key(id)
@@ -678,6 +858,7 @@ impl Lifecycle {
             let Some(exchange) = Exchange::new(Role::Payer, exchange_id, &admission.terms) else {
                 return;
             };
+            let exchange = exchange.dispatched_to(dispatch);
             // Queued under the payer lock, so a settlement's events can only
             // follow these.
             self.emit(dispatched_events(&exchange, &admission));
@@ -688,9 +869,35 @@ impl Lifecycle {
             id,
             EarlyDispatch {
                 exchange_id: exchange_id.into(),
+                dispatch,
                 settled: None,
+                final_unresolved: None,
             },
         );
+    }
+
+    /// Payer: the final's pay call for `id` ended without succeeding. The
+    /// exchange stays open, so a later settlement is still observed.
+    pub fn payer_final_unresolved(&self, id: &str, invoice: &Invoice, outcome: Outcome) {
+        let mut payer = lock_unpoisoned(&self.payer);
+        if let Some(exchange) = payer.bound.get_mut(id) {
+            if exchange.final_unresolved == Some(outcome) {
+                return;
+            }
+            exchange.final_unresolved = Some(outcome);
+            let events = [
+                exchange.invoice(1, invoice),
+                exchange.unresolved(1, invoice, outcome),
+            ];
+            self.emit(events);
+        } else if let Some(early) = payer.early.get_mut(id) {
+            early.final_unresolved = Some((invoice.clone(), outcome));
+        }
+    }
+
+    /// Payer: a paid attempt on `exchange_id` was refused before any terms.
+    pub fn payer_refused(&self, exchange_id: &str, dispatch: Dispatch, reason: Refusal) {
+        self.emit([refused(exchange_id, dispatch, reason)]);
     }
 
     /// Payer: the seller's settlement for `id` was checked and any final paid.
@@ -709,7 +916,12 @@ impl Lifecycle {
         };
         let mut payer = lock_unpoisoned(&self.payer);
         if let Some(exchange) = payer.bound.remove(id) {
-            self.emit(settled_events(&exchange, &settled));
+            let mut events = settled_events(&exchange, &settled);
+            // An unresolved final already published its invoice.
+            if exchange.final_unresolved.is_some() {
+                events[0] = None;
+            }
+            self.emit(events);
             payer.finished.insert(id, ());
             return;
         }
@@ -780,8 +992,18 @@ impl Lifecycle {
     /// Payer: `id` closed without usage; nothing more is observed for it.
     pub fn payer_abandoned(&self, id: &str) {
         let mut payer = lock_unpoisoned(&self.payer);
+        let paying = payer.paying.remove(id);
         payer.admitted.remove(id);
-        payer.early.remove(id);
+        // Dispatched while its deposit's pay call had not returned: that call
+        // has no result to wait for any more.
+        if let Some(early) = payer.early.remove(id)
+            && let Some(mut admission) = paying
+            && let Some(exchange) = Exchange::new(Role::Payer, &early.exchange_id, &admission.terms)
+        {
+            admission.unresolved = Some(Outcome::Abandoned);
+            let exchange = exchange.dispatched_to(early.dispatch);
+            self.emit(dispatched_events(&exchange, &admission));
+        }
         payer.bound.remove(id);
         payer.finished.insert(id, ());
     }
