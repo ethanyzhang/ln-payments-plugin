@@ -338,7 +338,7 @@ pub struct Engine {
     vouched: std::sync::Mutex<Recent<()>>,
     ready_seen: std::sync::Mutex<Recent<()>>,
     /// Sellers whose last deposit failed; the next selected request quotes again.
-    requote: std::sync::Mutex<BTreeSet<String>>,
+    requote: std::sync::Mutex<Recent<()>>,
     /// Seller: the models each buyer named in its Hello. A buyer that named
     /// none gets a ticket for every priced model, as older buyers expect.
     wanted: std::sync::Mutex<Recent<Recent<()>>>,
@@ -411,7 +411,7 @@ impl Engine {
             connected: Default::default(),
             vouched: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             ready_seen: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
-            requote: Default::default(),
+            requote: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             settlement_inflight: Default::default(),
@@ -646,7 +646,7 @@ impl Engine {
                 .quote_refused
                 .lock_unpoisoned()
                 .touch(&refusal_key(peer, &model), || (reason, now)) = (reason, now);
-            self.requote.lock_unpoisoned().insert(peer.into());
+            self.requote.lock_unpoisoned().insert(peer);
             self.changed.notify_waiters();
         }
         vec![]
@@ -876,10 +876,10 @@ impl Engine {
                 if let Some(invoice) = &final_invoice
                     && self.service.ledger.pinned_final_invoice(&id)?.as_ref() == Some(invoice)
                 {
-                    let state = self
-                        .service
-                        .ledger
-                        .request_charge_state(&id, &invoice.payment_hash)?;
+                    let state =
+                        self.service
+                            .ledger
+                            .request_charge_state(&id, 1, &invoice.payment_hash)?;
                     if let Some(outcome) = unresolved_outcome(state.as_deref()) {
                         self.lifecycle.payer_final_unresolved(&id, invoice, outcome);
                     }
@@ -1026,12 +1026,15 @@ impl Engine {
                     .lock_unpoisoned()
                     .get(&(peer.to_owned(), terms.model.clone()))
                     .cloned();
-                // A zero-deposit quote may replace the held one, with the
-                // seller's notice lost: ask for its outcome. Nothing else
-                // frees the slot, as no charge exists to reconcile.
-                let Some(held) = held.filter(|_| terms.deposit_msat == 0) else {
+                // The seller may have replaced a held ticket and its notice was
+                // lost: ask for its outcome. Only for a ticket with no charge,
+                // which nothing else would ever reconcile.
+                let Some(held) = held else {
                     return Err(error);
                 };
+                if self.service.ledger.request_has_charge(&held)? {
+                    return Err(error);
+                }
                 crate::diagnostics::record_error(&error);
                 return Ok(vec![Message::Recover { id: held }]);
             }
@@ -1105,7 +1108,10 @@ impl Engine {
                         .payer_admitted(&terms, cap, Some((invoice, Some(payment))))
                 }
                 Err(error) => {
-                    let state = self.service.ledger.request_charge_state(&terms.id, &hash)?;
+                    let state = self
+                        .service
+                        .ledger
+                        .request_charge_state(&terms.id, 0, &hash)?;
                     if let Some(outcome) = unresolved_outcome(state.as_deref()) {
                         self.lifecycle
                             .payer_deposit_unresolved(&terms, cap, invoice, outcome);
@@ -1127,7 +1133,7 @@ impl Engine {
                         &error.context("deposit failed; quoting again"),
                     );
                     // The ledger already closed the request as failed with its charge.
-                    self.requote.lock_unpoisoned().insert(peer.into());
+                    self.requote.lock_unpoisoned().insert(peer);
                     return Ok(vec![Message::DepositFailed { id: terms.id }]);
                 }
             }
@@ -1317,7 +1323,12 @@ impl Engine {
             let new_model = model.is_some_and(|model| self.ask(peer, model));
             let expired_unpriced =
                 model.is_some_and(|model| self.clear_expired_unpriced(peer, model));
-            let requote = self.requote.lock_unpoisoned().remove(peer);
+            let requote = {
+                let mut requote = self.requote.lock_unpoisoned();
+                let due = requote.contains(peer);
+                requote.remove(peer);
+                due
+            };
             if new_model || expired_unpriced || requote {
                 return Ok(self.scoped_quote(peer));
             }
@@ -1504,13 +1515,17 @@ impl Engine {
         let pricing = self.service.ledger.pricing()?;
         // A buyer at the strike limit gets the reason and no ticket, not even
         // an outstanding one: the gate would refuse it, so paying it is a loss.
-        let blocked = !pricing.is_empty()
+        let in_scope = |model: &String| match only {
+            Some(only) => only == model,
+            None => wanted.as_ref().is_none_or(|w| w.contains(model)),
+        };
+        // The check waits out settlement grace: skip it when only free models
+        // were asked.
+        let blocked = pricing.keys().any(&in_scope)
             && self.service.settled_strikes(peer).await?
                 >= mesh_llm_payments::ledger::metered::STRIKE_LIMIT;
         for (model, pricing) in &pricing {
-            if only.is_some_and(|only| only != model)
-                || (only.is_none() && wanted.as_ref().is_some_and(|w| !w.contains(model)))
-            {
+            if !in_scope(model) {
                 continue;
             }
             if blocked {
@@ -1624,9 +1639,7 @@ impl Engine {
             let Ok(Message::Admission { terms, .. }) = serde_json::from_str(&admission) else {
                 continue;
             };
-            if terms.pricing == *pricing
-                || (terms.deposit_msat > 0 && !self.service.ledger.metered_deposit_retired(&id)?)
-            {
+            if terms.pricing == *pricing {
                 continue;
             }
             // Hold the slot `receive_paid` takes, so no `Paid` records and
@@ -1638,12 +1651,10 @@ impl Engine {
                 set: &self.paid_inflight,
                 id: id.clone(),
             };
-            // Only the delete that still finds the ticket unpaid may abandon:
-            // a `Paid` that readied it first keeps it.
-            if (terms.deposit_msat == 0 || self.service.ledger.metered_deposit_retired(&id)?)
+            // The ledger decides, atomically with any receipt.
+            if self.service.ledger.abandon_unpayable_metered(&id)?
                 && self.tickets.discard_unpaid(&id, peer)?
             {
-                self.service.serve_abandon(&id)?;
                 dropped.push(id);
             }
         }
@@ -1786,7 +1797,7 @@ impl Engine {
             ));
         }
         self.refused.lock_unpoisoned().remove(&key);
-        self.requote.lock_unpoisoned().insert(peer.into());
+        self.requote.lock_unpoisoned().insert(peer);
         Ok(None)
     }
     /// The refusal for a claimed ready ticket whose terms exceed the current
@@ -1980,7 +1991,7 @@ impl Engine {
                 }
                 if tokio::time::Instant::now() >= until {
                     // Ask again next time: the seller may now say why.
-                    self.requote.lock_unpoisoned().insert(peer.into());
+                    self.requote.lock_unpoisoned().insert(peer);
                     return Ok(payment_required());
                 }
             }

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::metered::STRIKE_LIMIT;
+use super::metered::{MeteredOutcome, STRIKE_LIMIT};
 use super::{Ledger, read_amount};
 use crate::invoice::Invoice;
 
@@ -200,11 +200,18 @@ impl Ledger {
         Ok(changed == 1)
     }
 
-    /// Whether `request_id`'s deposit invoice was retired unpaid, so nothing
-    /// can pay it any more.
-    pub fn metered_deposit_retired(&self, request_id: &str) -> Result<bool> {
-        Ok(self.lock()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM metered_invoices WHERE request_id=?1 AND kind='deposit' AND state='forgiven')",
+    /// Abandon a request that nothing can pay any more: it has no deposit
+    /// invoice, or only one retired unpaid. One statement, so a receipt
+    /// recorded first keeps the request. True when the request is abandoned.
+    pub fn abandon_unpayable_metered(&self, request_id: &str) -> Result<bool> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE metered_requests SET state='abandoned',outcome=?2,bill_msat=NULL,deposit_paid_msat=0,remaining_msat=0
+             WHERE id=?1 AND state='admitted' AND NOT EXISTS(SELECT 1 FROM metered_invoices WHERE request_id=?1 AND kind='deposit' AND state!='forgiven')",
+            [request_id, &serde_json::to_string(&MeteredOutcome::Abandoned)?],
+        )?;
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metered_requests WHERE id=?1 AND state='abandoned')",
             [request_id],
             |r| r.get(0),
         )?)

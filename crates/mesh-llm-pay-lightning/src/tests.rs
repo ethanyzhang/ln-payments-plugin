@@ -1792,7 +1792,7 @@ async fn hello_naming_only_unpriced_models_gets_no_quote() {
 async fn requote_resends_the_scoped_hello() {
     let f = Fixture::new();
     f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
-    f.buyer.requote.lock().unwrap().insert("seller".into());
+    f.buyer.requote.lock().unwrap().insert("seller");
     let again = f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
     assert!(matches!(
         &again[..],
@@ -4329,4 +4329,88 @@ async fn a_lost_abandon_notice_does_not_hold_the_models_slot() {
         &f.buyer.channel("seller", again).await.unwrap()[..],
         [Message::Paid { .. }]
     ));
+}
+
+/// The ledger closes a quote only while nothing can pay it: a receipt recorded
+/// first, even one for a retired invoice, keeps the request.
+#[tokio::test]
+async fn a_recorded_deposit_keeps_its_request_from_being_closed() {
+    let f = Fixture::new();
+    let (id, _, invoice) = quoted(&f).await;
+    let hash = invoice.unwrap().payment_hash;
+    let ledger = &f.seller.service.ledger;
+    assert!(!ledger.abandon_unpayable_metered(&id).unwrap());
+    assert!(ledger.retire_expired_metered_deposit(&hash).unwrap());
+    ledger.mark_metered_received(&hash).unwrap();
+    assert!(!ledger.abandon_unpayable_metered(&id).unwrap());
+    assert!(ledger.metered_is_admitted(&id).unwrap());
+}
+
+/// A deposit's charge is not evidence about the final, even under one hash.
+#[tokio::test]
+async fn a_charge_state_is_read_for_its_own_segment() {
+    let f = Fixture::new();
+    let id = f.prepare().await;
+    let ledger = &f.buyer.service.ledger;
+    assert!(ledger.request_has_charge(&id).unwrap());
+    let hash = &f
+        .network
+        .received
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    assert!(ledger.request_charge_state(&id, 0, hash).unwrap().is_some());
+    assert!(ledger.request_charge_state(&id, 1, hash).unwrap().is_none());
+}
+
+/// The replaced ticket asked no deposit and the new one does: the held one
+/// still decides, since nothing else would reconcile it.
+#[tokio::test]
+async fn a_lost_abandon_notice_does_not_hold_the_slot_when_the_new_ticket_asks_a_deposit() {
+    let f = Fixture::new();
+    seed_warm_standing(&f).await;
+    f.buyer
+        .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    let event = gate("warm", "buyer");
+    assert_eq!(f.seller.gate(&event).unwrap().decision, Decision::Allow);
+    let (_, mut replies) = f.seller.replenish(&event).await.unwrap().unwrap();
+    let Message::Admission { terms, .. } = &replies[0] else {
+        panic!("expected admission");
+    };
+    assert_eq!(terms.deposit_msat, 0);
+    let old = terms.id.clone();
+    f.buyer.channel("seller", replies.remove(0)).await.unwrap();
+    let deposit_terms = AdmissionTerms {
+        id: "with-deposit".into(),
+        model: "model".into(),
+        pricing: price(),
+        deposit_msat: 1_000,
+        min_payment_msat: 1_000,
+    };
+    let invoice = f
+        .seller
+        .service
+        .wallet()
+        .await
+        .unwrap()
+        .create_invoice(Some(1_000), 600)
+        .await
+        .unwrap();
+    let asks = f
+        .buyer
+        .channel(
+            "seller",
+            Message::Admission {
+                terms: deposit_terms,
+                invoice: Some(invoice),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(&asks[..], [Message::Recover { id }] if id == &old));
 }

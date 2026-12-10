@@ -1041,8 +1041,8 @@ A pay call that does not succeed publishes `input_settlement_unresolved` or
 `output_settlement_unresolved` (`payer_asserted`) with `segment`,
 `payment_hash`, the invoice's `amount_msat` and `outcome`: `uncertain`
 (submitted, no final answer) or `failed` (the payment was closed unpaid). A
-payment the wallet could not be asked to make publishes nothing, and so does a
-deposit that no exchange was spent on. A final that settles later still publishes
+payment that leaves no reportable payment record publishes nothing, and so does
+a deposit that no exchange was spent on. A final that settles later still publishes
 `output_settlement_observed`.
 
 When a seller declines to quote the request being dispatched, the payer

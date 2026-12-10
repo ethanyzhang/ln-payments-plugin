@@ -690,15 +690,28 @@ impl Ledger {
 
     /// The state of `request_id`'s own charge for `hash`; a seller can reuse
     /// another request's hash.
-    pub fn request_charge_state(&self, request_id: &str, hash: &str) -> Result<Option<String>> {
+    pub fn request_charge_state(
+        &self,
+        request_id: &str,
+        segment: u32,
+        hash: &str,
+    ) -> Result<Option<String>> {
         Ok(self
             .lock()?
             .query_row(
-                "SELECT state FROM charges WHERE hash=?1 AND request_id=?2",
-                [hash, request_id],
+                "SELECT state FROM charges WHERE hash=?1 AND request_id=?2 AND segment=?3",
+                params![hash, request_id, segment],
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    pub fn request_has_charge(&self, request_id: &str) -> Result<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM charges WHERE request_id=?)",
+            [request_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// Persist the uncertainty boundary before making any submission call.
