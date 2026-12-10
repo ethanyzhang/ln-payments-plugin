@@ -64,10 +64,8 @@ impl Role {
 pub enum Outcome {
     /// Submitted, with no final answer from the wallet.
     Uncertain,
-    /// The wallet reported the payment failed.
+    /// The payment record was closed unpaid.
     Failed,
-    /// The exchange ended before the pay call returned.
-    Abandoned,
 }
 
 /// Why a seller refused to quote, as a bounded token.
@@ -552,8 +550,6 @@ struct EarlyDispatch {
 /// apart from the provider side's, whose admission IDs are another ledger's.
 #[derive(Default)]
 struct PayerState {
-    /// Admissions whose deposit pay call has not returned.
-    paying: BoundedMap<PayerAdmission>,
     /// Admissions recorded and waiting for the exchange they are spent on.
     admitted: BoundedMap<PayerAdmission>,
     /// Admissions dispatched before they were recorded.
@@ -754,28 +750,6 @@ impl Lifecycle {
         }
     }
 
-    /// Payer: the deposit for `terms` is about to be paid.
-    pub fn payer_paying(&self, terms: &AdmissionTerms, cap: u64, invoice: &Invoice) {
-        let mut payer = lock_unpoisoned(&self.payer);
-        if payer.finished.contains_key(&terms.id) {
-            return;
-        }
-        payer.paying.insert(
-            &terms.id,
-            PayerAdmission {
-                terms: terms.clone(),
-                cap,
-                deposit: Some((invoice.clone(), None)),
-                unresolved: None,
-            },
-        );
-    }
-
-    /// Payer: the deposit for `id` was never submitted; nothing to observe.
-    pub fn payer_not_paid(&self, id: &str) {
-        lock_unpoisoned(&self.payer).paying.remove(id);
-    }
-
     /// Payer: an admission was accepted and its deposit (if any) submitted.
     /// If it was already dispatched, its events are published now.
     pub fn payer_admitted(
@@ -811,7 +785,6 @@ impl Lifecycle {
     fn record_admission(&self, admission: PayerAdmission) {
         let id = admission.terms.id.clone();
         let mut payer = lock_unpoisoned(&self.payer);
-        payer.paying.remove(&id);
         // A replayed admission whose exchange is already observed adds nothing.
         if payer.finished.contains_key(&id) || payer.bound.contains_key(&id) {
             return;
@@ -992,18 +965,8 @@ impl Lifecycle {
     /// Payer: `id` closed without usage; nothing more is observed for it.
     pub fn payer_abandoned(&self, id: &str) {
         let mut payer = lock_unpoisoned(&self.payer);
-        let paying = payer.paying.remove(id);
         payer.admitted.remove(id);
-        // Dispatched while its deposit's pay call had not returned: that call
-        // has no result to wait for any more.
-        if let Some(early) = payer.early.remove(id)
-            && let Some(mut admission) = paying
-            && let Some(exchange) = Exchange::new(Role::Payer, &early.exchange_id, &admission.terms)
-        {
-            admission.unresolved = Some(Outcome::Abandoned);
-            let exchange = exchange.dispatched_to(early.dispatch);
-            self.emit(dispatched_events(&exchange, &admission));
-        }
+        payer.early.remove(id);
         payer.bound.remove(id);
         payer.finished.insert(id, ());
     }

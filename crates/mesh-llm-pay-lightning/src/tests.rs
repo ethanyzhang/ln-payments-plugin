@@ -3934,8 +3934,9 @@ async fn quoted(f: &Fixture) -> (String, Pricing, Option<Invoice>) {
         .channel("buyer", Message::Quote)
         .await
         .unwrap()
-        .remove(0);
-    let Message::Admission { terms, invoice } = admission else {
+        .into_iter()
+        .find(|reply| matches!(reply, Message::Admission { .. }));
+    let Some(Message::Admission { terms, invoice }) = admission else {
         panic!("expected admission");
     };
     (terms.id, terms.pricing, invoice)
@@ -3994,9 +3995,17 @@ async fn a_repriced_seller_replaces_a_zero_deposit_ticket_and_closes_a_late_acce
         .unwrap()
         .remove(0);
     let new_price = reprice(&f, 500_000);
-    let (new, pricing, _) = quoted(&f).await;
-    assert_ne!(new, old);
-    assert_eq!(pricing, new_price);
+    let replies = f.seller.channel("buyer", Message::Quote).await.unwrap();
+    let [
+        Message::Abandoned { id: closed },
+        Message::Admission { terms, .. },
+    ] = &replies[..]
+    else {
+        panic!("expected the old ticket closed, then the new one: {replies:?}");
+    };
+    assert_eq!(closed, &old);
+    assert_ne!(terms.id, old);
+    assert_eq!(terms.pricing, new_price);
     let answer = f.seller.channel("buyer", paid).await.unwrap();
     assert!(matches!(&answer[..], [Message::Abandoned { id }] if id == &old));
     for reply in answer {

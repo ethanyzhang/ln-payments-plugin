@@ -243,6 +243,27 @@ impl Ledger {
         Ok(())
     }
 
+    /// The final invoice of the settlement pinned for buyer request `id`.
+    pub fn pinned_final_invoice(
+        &self,
+        id: &str,
+    ) -> Result<Option<mesh_llm_wallet::invoice::Invoice>> {
+        let saved: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT value FROM settings WHERE key=?",
+                [format!("metered-settlement/{id}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(saved) = saved else {
+            return Ok(None);
+        };
+        let request: mesh_llm_payments_types::contract::SettleFinalRequest =
+            serde_json::from_str(&saved)?;
+        Ok(request.invoice)
+    }
+
     pub fn set_pricing(&self, model: &str, pricing: Option<&Pricing>) -> Result<()> {
         ensure!(
             !model.is_empty() && model.len() <= 1024,

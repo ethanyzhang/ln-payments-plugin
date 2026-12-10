@@ -470,6 +470,22 @@ async fn run_with_setup(
     PluginRuntime::run(plugin).await
 }
 
+/// The host's number for this dispatch of the exchange, when it sends one.
+fn host_attempt(event: &serde_json::Value) -> Option<u32> {
+    u32::try_from(event["attempt"].as_u64()?).ok()
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    #[test]
+    fn the_attempt_is_the_hosts_and_absent_from_older_hosts() {
+        let attempt = |event| super::host_attempt(&event);
+        assert_eq!(attempt(serde_json::json!({"attempt": 2})), Some(2));
+        assert_eq!(attempt(serde_json::json!({})), None);
+        assert_eq!(attempt(serde_json::json!({"attempt": -1})), None);
+    }
+}
+
 /// Buyer: refresh the selected seller and wait for its authenticated Ready.
 async fn buyer_dispatch(
     engine: &Engine,
@@ -499,11 +515,8 @@ async fn buyer_dispatch(
     .context("seller handshake deadline exceeded")??;
     let exchange = event["exchange_id"].as_str();
     let remaining = until.saturating_duration_since(tokio::time::Instant::now());
-    let attempt = event["attempt"]
-        .as_u64()
-        .and_then(|attempt| u32::try_from(attempt).ok());
     engine
-        .buyer_wait_for(peer, model, exchange, attempt, asked, remaining)
+        .buyer_wait_for(peer, model, exchange, host_attempt(event), asked, remaining)
         .await
 }
 

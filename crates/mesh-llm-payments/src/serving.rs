@@ -50,7 +50,7 @@ impl PaymentService {
     /// at that moment would turn ordinary sequential traffic into spurious
     /// refusals. A buyer that really stopped paying is still refused once the
     /// wait ends.
-    async fn settled_strikes(&self, buyer: &str) -> Result<u64> {
+    pub async fn settled_strikes(&self, buyer: &str) -> Result<u64> {
         let deadline = tokio::time::Instant::now() + STRIKE_SETTLEMENT_WAIT;
         loop {
             let strikes = self.ledger.metered_unpaid_finals(buyer)?;

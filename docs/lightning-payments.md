@@ -546,7 +546,8 @@ quote with no deposit is replaced at the next quote. One with a deposit is
 replaced only once that deposit can no longer be paid: its invoice (60 seconds)
 has expired, five more minutes have passed and the seller's wallet shows it
 unpaid. Until then the buyer is still offered the old terms. A paid ticket
-keeps the terms it was paid under.
+keeps the terms it was paid under. A buyer at the strike limit is offered no
+ticket until a final is paid.
 
 A seller sells under the name it shows on the mesh. Offers are advertised under
 the priced name (often the runtime ID, e.g. `local-gguf/sha256-…`) and buyers
@@ -701,10 +702,11 @@ inference, but does not cancel settlement for already-admitted requests. Manual
 per-inference approval is not supported. Provider/model approvals and price
 browsing are separate future features.
 
-`mesh_payment` is part of the `payments.v1` contract, but nothing applies it
-today: a request's `mesh_payment` neither restricts nor expands the spending
-profile. The policy alone decides what is paid. Existing remote-ingress
-restrictions remain authoritative.
+`mesh_payment` is part of the `payments.v1` contract (`routing_budget` takes
+it), but `pay-lightning` does not pass a request's `mesh_payment` on, so on the
+OpenAI request path it neither restricts nor expands the spending profile: the
+policy alone decides what is paid. Existing remote-ingress restrictions remain
+authoritative.
 
 Routing prefers local inference, eligible paid peers, then free peers. Paid peers
 are ranked by maximum output cost for the exact model, input rate breaking ties.
@@ -1038,10 +1040,9 @@ one exchange share `exchange_id` and differ in these two.
 A pay call that does not succeed publishes `input_settlement_unresolved` or
 `output_settlement_unresolved` (`payer_asserted`) with `segment`,
 `payment_hash`, the invoice's `amount_msat` and `outcome`: `uncertain`
-(submitted, no final answer), `failed` (the wallet said so) or `abandoned` (the
-seller closed the exchange before the deposit's pay call returned). A payment
-that was never submitted publishes nothing, and so does a deposit that no
-exchange was spent on. A final that settles later still publishes
+(submitted, no final answer) or `failed` (the payment was closed unpaid). A
+payment the wallet could not be asked to make publishes nothing, and so does a
+deposit that no exchange was spent on. A final that settles later still publishes
 `output_settlement_observed`.
 
 When a seller declines to quote the request being dispatched, the payer

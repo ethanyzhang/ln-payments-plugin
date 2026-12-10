@@ -568,29 +568,6 @@ async fn a_failed_deposit_is_reported_with_the_invoice_amount_only() {
     assert_eq!(last.preimage, None);
 }
 
-/// An exchange closed while the deposit's pay call had not returned.
-#[tokio::test]
-async fn an_exchange_that_ends_before_the_pay_call_returns_is_abandoned() {
-    let lifecycle = Lifecycle::default();
-    let mut events = lifecycle.capture();
-    lifecycle.payer_paying(&terms(), 100, &invoice(3));
-    lifecycle.payer_dispatched("private-recovery", "exchange", Dispatch::default());
-    lifecycle.payer_abandoned("private-recovery");
-    let published = drain(&mut events);
-    assert_eq!(
-        published.iter().map(|e| e.phase).collect::<Vec<_>>(),
-        [
-            "terms_accepted",
-            "input_invoice_issued",
-            "input_settlement_unresolved"
-        ]
-    );
-    assert_eq!(published[2].outcome, Some(Outcome::Abandoned));
-    // The call returning later adds nothing.
-    lifecycle.payer_admitted(&terms(), 100, deposit());
-    assert!(drain(&mut events).is_empty());
-}
-
 #[tokio::test]
 async fn a_repeated_unresolved_final_publishes_once_and_a_later_settlement_follows() {
     let lifecycle = Lifecycle::default();

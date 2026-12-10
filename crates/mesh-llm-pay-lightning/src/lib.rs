@@ -639,7 +639,8 @@ impl Engine {
     /// is waiting on it, and ask again on the next one.
     fn receive_refused(&self, peer: &str, model: Option<String>, reason: Refusal) -> Vec<Message> {
         let model = model.unwrap_or_default();
-        if model.len() <= MODEL_NAME_BYTES {
+        let seller = self.buy_peers.contains(peer) || self.connected.is_connected(peer);
+        if seller && model.len() <= MODEL_NAME_BYTES {
             let now = tokio::time::Instant::now();
             *self
                 .quote_refused
@@ -870,7 +871,11 @@ impl Engine {
         let settled = match settled {
             Ok(settled) => settled,
             Err(error) => {
-                if let Some(invoice) = &final_invoice {
+                // Only the invoice the ledger validated and pinned for this
+                // request: a rejected one is the seller's claim, not a payment.
+                if let Some(invoice) = &final_invoice
+                    && self.service.ledger.pinned_final_invoice(&id)?.as_ref() == Some(invoice)
+                {
                     let state = self.service.ledger.charge_state(&invoice.payment_hash)?;
                     if let Some(outcome) = unresolved_outcome(state.as_deref()) {
                         self.lifecycle.payer_final_unresolved(&id, invoice, outcome);
@@ -1005,6 +1010,11 @@ impl Engine {
                 "invoice metadata mismatch"
             );
         }
+        {
+            let mut refused = self.quote_refused.lock_unpoisoned();
+            refused.remove(&refusal_key(peer, &terms.model));
+            refused.remove(&refusal_key(peer, ""));
+        }
         let claimed = self.claim_buyer_admission(peer, &terms.model, &terms.id)?;
         let cap = match self.buyer_cap(peer, &terms.model, &terms.pricing).await {
             Ok(cap) => cap,
@@ -1062,7 +1072,6 @@ impl Engine {
         };
         {
             let hash = invoice.payment_hash.clone();
-            self.lifecycle.payer_paying(&terms, cap, &invoice);
             match self
                 .service
                 .pay_deposit(PayDepositRequest {
@@ -1077,11 +1086,9 @@ impl Engine {
                 }
                 Err(error) => {
                     let state = self.service.ledger.charge_state(&hash)?;
-                    match unresolved_outcome(state.as_deref()) {
-                        Some(outcome) => self
-                            .lifecycle
-                            .payer_deposit_unresolved(&terms, cap, invoice, outcome),
-                        None => self.lifecycle.payer_not_paid(&terms.id),
+                    if let Some(outcome) = unresolved_outcome(state.as_deref()) {
+                        self.lifecycle
+                            .payer_deposit_unresolved(&terms, cap, invoice, outcome);
                     }
                     // Only a charge the ledger closed as failed is retried with a
                     // fresh invoice; an unresolved one may still settle and must
@@ -1474,25 +1481,33 @@ impl Engine {
             .get(peer)
             .map(|models| models.map.keys().cloned().collect());
         let pricing = self.service.ledger.pricing()?;
-        for (model, pricing) in &pricing {
+        // A buyer at the strike limit gets the reason and no ticket, not even
+        // an outstanding one: the gate would refuse it, so paying it is a loss.
+        let blocked = !pricing.is_empty()
+            && self.service.settled_strikes(peer).await?
+                >= mesh_llm_payments::ledger::metered::STRIKE_LIMIT;
+        if blocked {
+            replies.push(Message::Refused {
+                model: None,
+                reason: Refusal::DebtBlocked,
+            });
+        }
+        for (model, pricing) in pricing.iter().filter(|_| !blocked) {
             if only.is_some_and(|only| only != model)
                 || (only.is_none() && wanted.as_ref().is_some_and(|w| !w.contains(model)))
             {
                 continue;
             }
-            self.retire_stale_tickets(peer, model, pricing)?;
+            // Tell a buyer that accepted a replaced ticket, so it frees the
+            // model's admission slot before the new one arrives.
+            replies.extend(
+                self.retire_stale_tickets(peer, model, pricing)?
+                    .into_iter()
+                    .map(|id| Message::Abandoned { id }),
+            );
             if self.tickets.outstanding(peer, model)? {
                 if let Some(admission) = self.tickets.admission(peer, model)? {
                     replies.push(serde_json::from_str(&admission)?);
-                }
-                // The ticket stays, but the gate refuses it: say why.
-                if self.service.ledger.metered_unpaid_finals(peer)?
-                    >= mesh_llm_payments::ledger::metered::STRIKE_LIMIT
-                {
-                    replies.push(Message::Refused {
-                        model: Some(model.clone()),
-                        reason: Refusal::DebtBlocked,
-                    });
                 }
                 continue;
             }
@@ -1575,8 +1590,14 @@ impl Engine {
     /// Seller: drop unpaid tickets quoted at a price `model` no longer has, so
     /// the next quote carries the current one. A deposit ticket is dropped only
     /// once its invoice was retired unpaid (expiry plus grace), since until
-    /// then the buyer may be paying it.
-    fn retire_stale_tickets(&self, peer: &str, model: &str, pricing: &Pricing) -> Result<()> {
+    /// then the buyer may be paying it. Returns the dropped admissions' IDs.
+    fn retire_stale_tickets(
+        &self,
+        peer: &str,
+        model: &str,
+        pricing: &Pricing,
+    ) -> Result<Vec<String>> {
+        let mut dropped = vec![];
         for (id, admission) in self.tickets.unready(peer, model)? {
             let Ok(Message::Admission { terms, .. }) = serde_json::from_str(&admission) else {
                 continue;
@@ -1590,9 +1611,10 @@ impl Engine {
             // a `Paid` that readied it first keeps it.
             if self.tickets.discard_unpaid(&id, peer)? {
                 self.service.serve_abandon(&id)?;
+                dropped.push(id);
             }
         }
-        Ok(())
+        Ok(dropped)
     }
     /// Replenish a consumed ticket without waiting for its final payment. Cold
     /// peers still establish standing through settlement before receiving credit.
