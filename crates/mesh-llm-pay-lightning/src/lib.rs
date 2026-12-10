@@ -569,6 +569,17 @@ impl Engine {
     }
 
     pub async fn channel(&self, peer: &str, message: Message) -> Result<Vec<Message>> {
+        self.channel_correlated(peer, message, "").await
+    }
+
+    /// [`Self::channel`] for a message whose envelope carries `quote`, the
+    /// correlation ID of the quote it answers.
+    pub async fn channel_correlated(
+        &self,
+        peer: &str,
+        message: Message,
+        quote: &str,
+    ) -> Result<Vec<Message>> {
         self.known.lock_unpoisoned().insert(peer);
         self.free_peers.lock_unpoisoned().remove(peer);
         match message {
@@ -632,7 +643,9 @@ impl Engine {
                 Ok(vec![])
             }
             Message::Unpriced { model } => self.receive_unpriced(peer, model),
-            Message::Refused { model, reason } => Ok(self.receive_refused(peer, model, reason, "")),
+            Message::Refused { model, reason } => {
+                Ok(self.receive_refused(peer, model, reason, quote))
+            }
         }
     }
     /// Buyer: remember why `peer` just refused to quote, for the request that
@@ -665,21 +678,6 @@ impl Engine {
         [model, ""]
             .iter()
             .find_map(|model| refused.get(&refusal_key(peer, quote, model)).copied())
-    }
-    /// [`Self::channel`] for a message whose envelope carries `quote`, the
-    /// correlation ID of the quote it answers.
-    pub async fn channel_correlated(
-        &self,
-        peer: &str,
-        message: Message,
-        quote: &str,
-    ) -> Result<Vec<Message>> {
-        match message {
-            Message::Refused { model, reason } => {
-                Ok(self.receive_refused(peer, model, reason, quote))
-            }
-            message => self.channel(peer, message).await,
-        }
     }
     /// Buyer: remember that `peer` explicitly serves `model` without pricing.
     fn receive_unpriced(&self, peer: &str, model: String) -> Result<Vec<Message>> {

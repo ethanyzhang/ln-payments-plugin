@@ -4421,3 +4421,24 @@ async fn a_lost_abandon_notice_does_not_hold_the_slot_when_the_new_ticket_asks_a
         .unwrap();
     assert!(matches!(&asks[..], [Message::Recover { id }] if id == &old));
 }
+
+/// A refusal is a reply like any other: a seller whose first word is one is
+/// known to speak the protocol, so no concurrent request takes it for free.
+#[tokio::test]
+async fn a_seller_whose_first_reply_is_a_refusal_is_not_taken_for_free() {
+    let f = Fixture::new();
+    f.buyer.free_peers.lock().unwrap().insert("seller");
+    f.buyer
+        .channel_correlated(
+            "seller",
+            Message::Refused {
+                model: None,
+                reason: Refusal::DebtBlocked,
+            },
+            "quote",
+        )
+        .await
+        .unwrap();
+    assert!(f.buyer.known.lock().unwrap().contains("seller"));
+    assert!(!f.buyer.free_peers.lock().unwrap().contains("seller"));
+}
