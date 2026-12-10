@@ -705,8 +705,9 @@ browsing are separate future features.
 `mesh_payment` is part of the `payments.v1` contract (`routing_budget` takes
 it), but `pay-lightning` does not pass a request's `mesh_payment` on, so on the
 OpenAI request path it neither restricts nor expands the spending profile: the
-policy alone decides what is paid. Existing remote-ingress restrictions remain
-authoritative.
+policy alone decides what is paid. In particular, a request carrying
+`{"mode":"free_only"}` is still charged under a paid policy. Existing
+remote-ingress restrictions remain authoritative.
 
 Routing prefers local inference, eligible paid peers, then free peers. Paid peers
 are ranked by maximum output cost for the exact model, input rate breaking ties.
@@ -1029,7 +1030,8 @@ proves the invoice was paid. It can't move funds, but it is bearer evidence: it
 doesn't identify the payer, so anything that accepts a preimage alone as proof
 of purchase accepts it from whoever holds it. A subscriber should not disclose
 it beyond the exchange's counterparty, which already has it. Payment hashes
-are linkable metadata, and fee amounts can hint at which wallet a node uses.
+are linkable metadata, and fee amounts can hint at which wallet a node uses. `target_peer_id`
+links each payer event to a seller.
 
 ### Attempts, unresolved payments and refusals (`pay-lightning`)
 
@@ -1042,16 +1044,25 @@ A pay call that does not succeed publishes `input_settlement_unresolved` or
 `payment_hash`, the invoice's `amount_msat` and `outcome`: `uncertain`
 (submitted, no final answer) or `failed` (the payment was closed unpaid). A
 payment that leaves no reportable payment record publishes nothing, and so does
-a deposit that no exchange was spent on. A final that settles later still publishes
-`output_settlement_observed`.
+a deposit that no exchange was spent on. A final that later settles, because the
+seller's settlement for it arrives again while this process still holds the
+exchange, publishes `output_settlement_observed`. An unresolved deposit that
+settles later publishes no `input_settlement_observed`.
 
 When a seller declines to quote the request being dispatched, the payer
 publishes one `refused` event with `reason`: `protocol_version`, `debt_blocked`
 or `admission_refused`. It carries no terms, amounts or invoices, and the
 request gets the same 402 as before, without the wait. A seller that says
-nothing publishes no `refused` event. The buyer names each quote in the channel
-envelope's `correlation_id`, the seller echoes it, and only the request that
-sent that quote takes the refusal. The message bodies do not change.
+nothing publishes no `refused` event. A `refused` event repeated for one
+exchange by a host that sends no `attempt` has the same `event_ref` and adds
+nothing.
+
+The seller says so with a new `pay.ln.v1` message, `refused`, with `reason` and
+`model` (null when the reason applies to every model). A buyer from an earlier
+release cannot parse it, logs an error and behaves as before. The buyer names
+each quote in the channel envelope's `correlation_id`, the seller echoes it, and
+only the request that sent that quote takes the refusal. The existing messages
+do not change.
 
 Consumers must skip phases they do not know.
 

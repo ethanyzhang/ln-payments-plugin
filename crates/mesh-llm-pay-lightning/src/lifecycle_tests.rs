@@ -592,3 +592,54 @@ async fn a_repeated_unresolved_final_publishes_once_and_a_later_settlement_follo
         ["output_settlement_observed", "final_accounted"]
     );
 }
+
+#[tokio::test]
+async fn a_final_invoice_is_published_once_across_changing_outcomes() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_dispatched("private-recovery", "exchange", Dispatch::default());
+    drain(&mut events);
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Uncertain);
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Failed);
+    assert_eq!(
+        drain(&mut events)
+            .iter()
+            .map(|e| e.phase)
+            .collect::<Vec<_>>(),
+        [
+            "output_invoice_issued",
+            "output_settlement_unresolved",
+            "output_settlement_unresolved"
+        ]
+    );
+}
+
+/// Everything about the final arrives before the admission is recorded.
+#[tokio::test]
+async fn an_early_unresolved_then_settled_final_publishes_its_invoice_once() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_dispatched("private-recovery", "exchange", Dispatch::default());
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Uncertain);
+    lifecycle.payer_settled(
+        "private-recovery",
+        Some(&invoice(7)),
+        Some(&payment(PaymentStatus::Succeeded)),
+        9,
+    );
+    lifecycle.payer_admitted(&terms(), 100, None);
+    assert_eq!(
+        drain(&mut events)
+            .iter()
+            .map(|e| e.phase)
+            .collect::<Vec<_>>(),
+        [
+            "terms_accepted",
+            "output_invoice_issued",
+            "output_settlement_unresolved",
+            "output_settlement_observed",
+            "final_accounted"
+        ]
+    );
+}

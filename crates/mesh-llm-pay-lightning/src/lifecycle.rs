@@ -803,7 +803,12 @@ impl Lifecycle {
             }
             match &early.settled {
                 Some(settled) => {
-                    events.extend(settled_events(&exchange, settled));
+                    let mut settled = settled_events(&exchange, settled);
+                    // An unresolved final already published its invoice.
+                    if exchange.final_unresolved.is_some() {
+                        settled[0] = None;
+                    }
+                    events.extend(settled);
                     payer.finished.insert(&id, ());
                 }
                 None => payer.bound.insert(&id, exchange),
@@ -854,12 +859,15 @@ impl Lifecycle {
     pub fn payer_final_unresolved(&self, id: &str, invoice: &Invoice, outcome: Outcome) {
         let mut payer = lock_unpoisoned(&self.payer);
         if let Some(exchange) = payer.bound.get_mut(id) {
-            if exchange.final_unresolved == Some(outcome) {
+            let previous = exchange.final_unresolved.replace(outcome);
+            if previous == Some(outcome) {
                 return;
             }
-            exchange.final_unresolved = Some(outcome);
             let events = [
-                exchange.invoice(1, invoice),
+                previous
+                    .is_none()
+                    .then(|| exchange.invoice(1, invoice))
+                    .flatten(),
                 exchange.unresolved(1, invoice, outcome),
             ];
             self.emit(events);
