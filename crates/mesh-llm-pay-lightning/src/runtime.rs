@@ -470,22 +470,6 @@ async fn run_with_setup(
     PluginRuntime::run(plugin).await
 }
 
-/// The host's number for this dispatch of the exchange, when it sends one.
-fn host_attempt(event: &serde_json::Value) -> Option<u32> {
-    u32::try_from(event["attempt"].as_u64()?).ok()
-}
-
-#[cfg(test)]
-mod attempt_tests {
-    #[test]
-    fn the_attempt_is_the_hosts_and_absent_from_older_hosts() {
-        let attempt = |event| super::host_attempt(&event);
-        assert_eq!(attempt(serde_json::json!({"attempt": 2})), Some(2));
-        assert_eq!(attempt(serde_json::json!({})), None);
-        assert_eq!(attempt(serde_json::json!({"attempt": -1})), None);
-    }
-}
-
 /// Buyer: refresh the selected seller and wait for its authenticated Ready.
 async fn buyer_dispatch(
     engine: &Engine,
@@ -502,21 +486,47 @@ async fn buyer_dispatch(
     let deadline = std::time::Duration::from_secs(28);
     let asked = tokio::time::Instant::now();
     let until = asked + deadline;
-    tokio::time::timeout_at(until, async {
+    let quote_asked = tokio::time::timeout_at(until, async {
+        let mut quote_asked = false;
         for message in engine.peer_up_for(peer, Some(model)).await? {
+            quote_asked |= matches!(message, super::Message::Quote);
             if let Err(error) = send(context, peer, &message).await {
                 engine.peer_down(peer);
                 return Err(error);
             }
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(quote_asked)
     })
     .await
     .context("seller handshake deadline exceeded")??;
-    let exchange = event["exchange_id"].as_str();
     let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+    wait_for_dispatch(
+        engine,
+        peer,
+        model,
+        event,
+        quote_asked.then_some(asked),
+        remaining,
+    )
+    .await
+}
+
+/// Wait for the ticket, naming the host's exchange and attempt from `event`.
+pub(crate) async fn wait_for_dispatch(
+    engine: &Engine,
+    peer: &str,
+    model: &str,
+    event: &serde_json::Value,
+    asked: Option<tokio::time::Instant>,
+    deadline: std::time::Duration,
+) -> Result<mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision> {
+    let exchange = event["exchange_id"].as_str();
+    // Absent from older hosts.
+    let attempt = event["attempt"]
+        .as_u64()
+        .and_then(|attempt| u32::try_from(attempt).ok());
     engine
-        .buyer_wait_for(peer, model, exchange, host_attempt(event), asked, remaining)
+        .buyer_wait_for(peer, model, exchange, attempt, asked, deadline)
         .await
 }
 

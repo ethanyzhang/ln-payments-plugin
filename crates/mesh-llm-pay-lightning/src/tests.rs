@@ -3452,13 +3452,14 @@ async fn blocked_peer_quote_does_not_stall_honest_buyer_and_deposit_failed_is_ra
         "honest buyer must complete while blocked peer's quote is still waiting"
     );
     let blocked_replies = blocked_quote.await.unwrap().unwrap();
-    assert!(matches!(
-        &blocked_replies[..],
-        [Message::Refused {
-            model: None,
+    assert!(!blocked_replies.is_empty());
+    assert!(blocked_replies.iter().all(|reply| matches!(
+        reply,
+        Message::Refused {
+            model: Some(_),
             reason: Refusal::DebtBlocked
-        }]
-    ));
+        }
+    )));
 
     // Alternating Quote + DepositFailed beyond the window cap is rejected.
     let mut rejected = false;
@@ -4135,7 +4136,7 @@ async fn refused_attempt(
             "model",
             Some("exchange"),
             Some(2),
-            asked,
+            Some(asked),
             std::time::Duration::from_millis(100),
         )
         .await
@@ -4224,4 +4225,108 @@ async fn a_silent_seller_or_an_old_refusal_publishes_no_refusal() {
         .unwrap();
     assert_eq!(decision.status, Some(402));
     assert!(phases(&mut events).is_empty());
+}
+
+#[tokio::test]
+async fn the_host_event_names_each_attempt_and_older_hosts_name_none() {
+    for (event, attempt) in [
+        (json!({"exchange_id":"exchange","attempt":2}), Some(2)),
+        (json!({"exchange_id":"exchange"}), None),
+    ] {
+        let f = Fixture::new();
+        let mut events = f.buyer.lifecycle.capture();
+        let id = f.prepare().await;
+        f.buyer
+            .channel("seller", Message::Ready { id })
+            .await
+            .unwrap();
+        crate::runtime::wait_for_dispatch(
+            &f.buyer,
+            "seller",
+            "model",
+            &event,
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let accepted = events.try_recv().unwrap();
+        assert_eq!(accepted.attempt, attempt);
+        assert_eq!(accepted.target_peer_id.as_deref(), Some("seller"));
+        assert_eq!(accepted.exchange_id, "exchange");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_asked_for_no_quote_takes_no_refusal() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    f.buyer
+        .channel(
+            "seller",
+            Message::Refused {
+                model: Some("model".into()),
+                reason: Refusal::DebtBlocked,
+            },
+        )
+        .await
+        .unwrap();
+    crate::runtime::wait_for_dispatch(
+        &f.buyer,
+        "seller",
+        "model",
+        &json!({"exchange_id":"exchange"}),
+        None,
+        std::time::Duration::from_millis(100),
+    )
+    .await
+    .unwrap();
+    assert!(phases(&mut events).is_empty());
+}
+
+/// The seller replaced the held admission and its notice was lost: the next
+/// quote makes the buyer ask for the held one's outcome.
+#[tokio::test]
+async fn a_lost_abandon_notice_does_not_hold_the_models_slot() {
+    let f = Fixture::new();
+    seed_warm_standing(&f).await;
+    f.buyer
+        .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    let event = gate("warm", "buyer");
+    assert_eq!(f.seller.gate(&event).unwrap().decision, Decision::Allow);
+    let (_, mut replies) = f.seller.replenish(&event).await.unwrap().unwrap();
+    let Message::Admission { terms, .. } = &replies[0] else {
+        panic!("expected admission");
+    };
+    let old = terms.id.clone();
+    f.buyer.channel("seller", replies.remove(0)).await.unwrap();
+    reprice(&f, 500_000);
+    let new = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    // The `Abandoned` before it never arrives.
+    let asks = f.buyer.channel("seller", new).await.unwrap();
+    assert!(matches!(&asks[..], [Message::Recover { id }] if id == &old));
+    for message in asks {
+        for reply in f.seller.channel("buyer", message).await.unwrap() {
+            f.buyer.channel("seller", reply).await.unwrap();
+        }
+    }
+    let again = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(matches!(
+        &f.buyer.channel("seller", again).await.unwrap()[..],
+        [Message::Paid { .. }]
+    ));
 }

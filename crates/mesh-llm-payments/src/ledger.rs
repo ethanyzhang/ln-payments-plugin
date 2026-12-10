@@ -688,6 +688,19 @@ impl Ledger {
             .optional()?)
     }
 
+    /// The state of `request_id`'s own charge for `hash`; a seller can reuse
+    /// another request's hash.
+    pub fn request_charge_state(&self, request_id: &str, hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT state FROM charges WHERE hash=?1 AND request_id=?2",
+                [hash, request_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Persist the uncertainty boundary before making any submission call.
     /// The payment service serializes this with wallet I/O.
     pub fn begin_submission(&self, hash: &str) -> Result<()> {
