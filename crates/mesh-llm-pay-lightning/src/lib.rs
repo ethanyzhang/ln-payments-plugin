@@ -365,7 +365,7 @@ pub struct Engine {
     free_peer_probe: std::time::Duration,
     unpriced_ttl: std::time::Duration,
     /// Buyer: each seller's latest reason for not quoting, and when it came.
-    quote_refused: std::sync::Mutex<Recent<(Refusal, tokio::time::Instant)>>,
+    quote_refused: std::sync::Mutex<Recent<Refusal>>,
     /// Seller: peers whose `Hello` named a protocol version this node cannot quote.
     incompatible: std::sync::Mutex<Recent<()>>,
     buyer_ready: std::sync::Mutex<BTreeSet<(String, String)>>,
@@ -632,38 +632,54 @@ impl Engine {
                 Ok(vec![])
             }
             Message::Unpriced { model } => self.receive_unpriced(peer, model),
-            Message::Refused { model, reason } => Ok(self.receive_refused(peer, model, reason)),
+            Message::Refused { model, reason } => Ok(self.receive_refused(peer, model, reason, "")),
         }
     }
     /// Buyer: remember why `peer` just refused to quote, for the request that
     /// is waiting on it, and ask again on the next one.
-    fn receive_refused(&self, peer: &str, model: Option<String>, reason: Refusal) -> Vec<Message> {
+    fn receive_refused(
+        &self,
+        peer: &str,
+        model: Option<String>,
+        reason: Refusal,
+        quote: &str,
+    ) -> Vec<Message> {
         let model = model.unwrap_or_default();
         let seller = self.buy_peers.contains(peer) || self.connected.is_connected(peer);
-        if seller && model.len() <= MODEL_NAME_BYTES {
-            let now = tokio::time::Instant::now();
-            *self
-                .quote_refused
-                .lock_unpoisoned()
-                .touch(&refusal_key(peer, &model), || (reason, now)) = (reason, now);
+        if seller && model.len() <= MODEL_NAME_BYTES && quote.len() <= MAX_ADMISSION_ID_BYTES {
             self.requote.lock_unpoisoned().insert(peer);
-            self.changed.notify_waiters();
+            // Only the quote it answers takes the reason.
+            if !quote.is_empty() {
+                *self
+                    .quote_refused
+                    .lock_unpoisoned()
+                    .touch(&refusal_key(peer, quote, &model), || reason) = reason;
+                self.changed.notify_waiters();
+            }
         }
         vec![]
     }
-    /// Why `peer` refused to quote `model` at or after `since`, if it did.
-    fn refused_since(
-        &self,
-        peer: &str,
-        model: &str,
-        since: tokio::time::Instant,
-    ) -> Option<Refusal> {
+    /// Why `peer` refused the quote `quote` for `model`, if it did.
+    fn refused_quote(&self, peer: &str, quote: &str, model: &str) -> Option<Refusal> {
         let refused = self.quote_refused.lock_unpoisoned();
         [model, ""]
             .iter()
-            .filter_map(|model| refused.get(&refusal_key(peer, model)))
-            .find(|(_, at)| *at >= since)
-            .map(|(reason, _)| *reason)
+            .find_map(|model| refused.get(&refusal_key(peer, quote, model)).copied())
+    }
+    /// [`Self::channel`] for a message whose envelope carries `quote`, the
+    /// correlation ID of the quote it answers.
+    pub async fn channel_correlated(
+        &self,
+        peer: &str,
+        message: Message,
+        quote: &str,
+    ) -> Result<Vec<Message>> {
+        match message {
+            Message::Refused { model, reason } => {
+                Ok(self.receive_refused(peer, model, reason, quote))
+            }
+            message => self.channel(peer, message).await,
+        }
     }
     /// Buyer: remember that `peer` explicitly serves `model` without pricing.
     fn receive_unpriced(&self, peer: &str, model: String) -> Result<Vec<Message>> {
@@ -1012,11 +1028,6 @@ impl Engine {
                 *invoice == Invoice::parse(&invoice.bolt11)?,
                 "invoice metadata mismatch"
             );
-        }
-        {
-            let mut refused = self.quote_refused.lock_unpoisoned();
-            refused.remove(&refusal_key(peer, &terms.model));
-            refused.remove(&refusal_key(peer, ""));
         }
         let claimed = match self.claim_buyer_admission(peer, &terms.model, &terms.id) {
             Ok(claimed) => claimed,
@@ -1651,6 +1662,15 @@ impl Engine {
                 set: &self.paid_inflight,
                 id: id.clone(),
             };
+            // Read again under the slot: a `Paid` may have readied it since.
+            if !self
+                .tickets
+                .unready(peer, model)?
+                .iter()
+                .any(|(unready, _)| *unready == id)
+            {
+                continue;
+            }
             // The ledger decides, atomically with any receipt.
             if self.service.ledger.abandon_unpayable_metered(&id)?
                 && self.tickets.discard_unpaid(&id, peer)?
@@ -1899,7 +1919,7 @@ impl Engine {
         self.changed.notify_waiters();
     }
     /// [`Self::buyer_wait_for`] a request whose host named no attempt, whose
-    /// quote was asked now.
+    /// request sent no quote of its own.
     pub async fn buyer_wait(
         &self,
         peer: &str,
@@ -1907,21 +1927,20 @@ impl Engine {
         exchange: Option<&str>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
-        let asked = Some(tokio::time::Instant::now());
-        self.buyer_wait_for(peer, model, exchange, None, asked, deadline)
+        self.buyer_wait_for(peer, model, exchange, None, None, deadline)
             .await
     }
     /// Only an authenticated seller's Ready permits dispatch, never Hello timing.
     /// `attempt` is the host's number for this dispatch of `exchange`, and
-    /// `asked` when this request asked the seller to quote, if it did: only
-    /// such a request takes a refusal as its own.
+    /// `quote` the correlation ID of the quote this request sent, if it sent
+    /// one: only such a request takes a refusal.
     pub async fn buyer_wait_for(
         &self,
         peer: &str,
         model: &str,
         exchange: Option<&str>,
         attempt: Option<u32>,
-        asked: Option<tokio::time::Instant>,
+        quote: Option<&str>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
         ensure!(self.buyer_enabled(peer).await, "seller not authorized");
@@ -1958,7 +1977,7 @@ impl Engine {
                 }
                 return Ok(OpenAiExchangeDecision::default());
             }
-            if let Some(reason) = asked.and_then(|at| self.refused_since(peer, model, at)) {
+            if let Some(reason) = quote.and_then(|quote| self.refused_quote(peer, quote, model)) {
                 if let Some(exchange) = exchange {
                     self.lifecycle
                         .payer_refused(exchange, dispatch_to(peer, attempt), reason);
@@ -2234,8 +2253,8 @@ fn dispatch_to(peer: &str, attempt: Option<u32>) -> Dispatch {
     }
 }
 
-fn refusal_key(peer: &str, model: &str) -> String {
-    format!("{peer}\0{model}")
+fn refusal_key(peer: &str, quote: &str, model: &str) -> String {
+    format!("{peer}\0{quote}\0{model}")
 }
 
 /// The rate ceiling a seller's rates were checked against.

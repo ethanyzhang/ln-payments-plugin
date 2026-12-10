@@ -340,11 +340,13 @@ async fn run_with_setup(
                             Message::Ready { id } => Some(id.clone()),
                             _ => None,
                         };
+                        let quote = &message.correlation_id;
                         for reply in engine
-                            .channel(&message.source_peer_id, message_body)
+                            .channel_correlated(&message.source_peer_id, message_body, quote)
                             .await?
                         {
-                            send(&mut context, &message.source_peer_id, &reply).await?;
+                            send_correlated(&mut context, &message.source_peer_id, &reply, quote)
+                                .await?;
                         }
                         if let Some(id) = ready
                             && engine.vouch_once(&message.source_peer_id, &id)?
@@ -484,13 +486,13 @@ async fn buyer_dispatch(
         "selected model name is too long"
     );
     let deadline = std::time::Duration::from_secs(28);
-    let asked = tokio::time::Instant::now();
-    let until = asked + deadline;
+    let until = tokio::time::Instant::now() + deadline;
+    let quote = uuid::Uuid::new_v4().to_string();
     let quote_asked = tokio::time::timeout_at(until, async {
         let mut quote_asked = false;
         for message in engine.peer_up_for(peer, Some(model)).await? {
             quote_asked |= matches!(message, super::Message::Quote);
-            if let Err(error) = send(context, peer, &message).await {
+            if let Err(error) = send_correlated(context, peer, &message, &quote).await {
                 engine.peer_down(peer);
                 return Err(error);
             }
@@ -505,7 +507,7 @@ async fn buyer_dispatch(
         peer,
         model,
         event,
-        quote_asked.then_some(asked),
+        quote_asked.then_some(quote.as_str()),
         remaining,
     )
     .await
@@ -517,7 +519,7 @@ pub(crate) async fn wait_for_dispatch(
     peer: &str,
     model: &str,
     event: &serde_json::Value,
-    asked: Option<tokio::time::Instant>,
+    quote: Option<&str>,
     deadline: std::time::Duration,
 ) -> Result<mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision> {
     let exchange = event["exchange_id"].as_str();
@@ -526,7 +528,7 @@ pub(crate) async fn wait_for_dispatch(
         .as_u64()
         .and_then(|attempt| u32::try_from(attempt).ok());
     engine
-        .buyer_wait_for(peer, model, exchange, attempt, asked, deadline)
+        .buyer_wait_for(peer, model, exchange, attempt, quote, deadline)
         .await
 }
 
@@ -794,10 +796,21 @@ async fn dispatch_channel_work(
 }
 
 async fn send(context: &mut PluginContext<'_>, peer: &str, message: &Message) -> Result<()> {
+    send_correlated(context, peer, message, "").await
+}
+
+/// [`send`], naming the quote in the envelope's correlation ID: a seller echoes
+/// it on its replies, and one that does not know it ignores it.
+async fn send_correlated(
+    context: &mut PluginContext<'_>,
+    peer: &str,
+    message: &Message,
+    quote: &str,
+) -> Result<()> {
     let _timing = crate::diagnostics::Timing::start("channel_send", message.kind());
-    context
-        .send_json_channel(CHANNEL, peer, "payment", message)
-        .await
+    let mut envelope = mesh_llm_plugin::json_channel_message(CHANNEL, peer, "payment", message)?;
+    envelope.correlation_id = quote.to_owned();
+    context.send_channel_message(envelope).await
 }
 fn record_error(error: &anyhow::Error) {
     crate::diagnostics::record_error(error);

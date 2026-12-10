@@ -4119,15 +4119,17 @@ async fn an_unresolved_final_is_reported_and_the_exchange_stays_open() {
     );
 }
 
-/// The refusal the buyer published for a request that asked `seller` at `asked`.
+/// The refusal the buyer published for a request whose quote `replies` answer.
 async fn refused_attempt(
     f: &Fixture,
     replies: Vec<Message>,
 ) -> (OpenAiExchangeDecision, Vec<crate::lifecycle::Event>) {
     let mut events = f.buyer.lifecycle.capture();
-    let asked = tokio::time::Instant::now();
     for reply in replies {
-        f.buyer.channel("seller", reply).await.unwrap();
+        f.buyer
+            .channel_correlated("seller", reply, "quote")
+            .await
+            .unwrap();
     }
     let decision = f
         .buyer
@@ -4136,7 +4138,7 @@ async fn refused_attempt(
             "model",
             Some("exchange"),
             Some(2),
-            Some(asked),
+            Some("quote"),
             std::time::Duration::from_millis(100),
         )
         .await
@@ -4199,26 +4201,30 @@ async fn an_admission_error_and_an_unknown_protocol_have_their_own_reasons() {
 }
 
 #[tokio::test]
-async fn a_silent_seller_or_an_old_refusal_publishes_no_refusal() {
+async fn a_silent_seller_or_another_quotes_refusal_publishes_no_refusal() {
     let f = Fixture::new();
     let mut events = f.buyer.lifecycle.capture();
-    f.buyer
-        .channel(
-            "seller",
-            Message::Refused {
-                model: None,
-                reason: Refusal::DebtBlocked,
-            },
-        )
-        .await
-        .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    for quote in ["", "earlier"] {
+        f.buyer
+            .channel_correlated(
+                "seller",
+                Message::Refused {
+                    model: None,
+                    reason: Refusal::DebtBlocked,
+                },
+                quote,
+            )
+            .await
+            .unwrap();
+    }
     let decision = f
         .buyer
-        .buyer_wait(
+        .buyer_wait_for(
             "seller",
             "model",
             Some("exchange"),
+            None,
+            Some("quote"),
             std::time::Duration::from_millis(100),
         )
         .await
@@ -4262,12 +4268,13 @@ async fn a_request_that_asked_for_no_quote_takes_no_refusal() {
     let f = Fixture::new();
     let mut events = f.buyer.lifecycle.capture();
     f.buyer
-        .channel(
+        .channel_correlated(
             "seller",
             Message::Refused {
                 model: Some("model".into()),
                 reason: Refusal::DebtBlocked,
             },
+            "quote",
         )
         .await
         .unwrap();

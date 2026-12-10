@@ -1049,7 +1049,9 @@ When a seller declines to quote the request being dispatched, the payer
 publishes one `refused` event with `reason`: `protocol_version`, `debt_blocked`
 or `admission_refused`. It carries no terms, amounts or invoices, and the
 request gets the same 402 as before, without the wait. A seller that says
-nothing publishes no `refused` event.
+nothing publishes no `refused` event. The buyer names each quote in the channel
+envelope's `correlation_id`, the seller echoes it, and only the request that
+sent that quote takes the refusal. The message bodies do not change.
 
 Consumers must skip phases they do not know.
 
