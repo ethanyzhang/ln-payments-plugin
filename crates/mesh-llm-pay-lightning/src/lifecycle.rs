@@ -813,7 +813,10 @@ impl Lifecycle {
                     events.extend(settled);
                     payer.finished.insert(&id, ());
                 }
-                None => payer.bound.insert(&id, exchange),
+                None => {
+                    payer.bound.insert(&id, exchange);
+                    payer.spent.insert(&id, admission);
+                }
             }
             self.emit(events);
             return;
@@ -857,9 +860,8 @@ impl Lifecycle {
         );
     }
 
-    /// Payer: the host refused the exchange `id` was dispatched on before
-    /// sending it. The next dispatch publishes its events under its own
-    /// exchange.
+    /// Payer: the exchange `id` was dispatched on never reached the seller.
+    /// The next dispatch publishes its events under its own exchange.
     pub fn payer_undispatched(&self, id: &str) {
         let mut payer = lock_unpoisoned(&self.payer);
         payer.early.remove(id);

@@ -4629,23 +4629,112 @@ async fn a_ticket_claimed_for_a_refused_route_serves_the_next_request() {
     f.buyer.channel("seller", bill).await.unwrap();
 }
 
+async fn claim(f: &Fixture, exchange: &str) -> Decision {
+    f.buyer
+        .buyer_wait_for(
+            "seller",
+            "model",
+            Some(exchange),
+            Some(0),
+            None,
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .unwrap()
+        .decision
+}
+
+/// The seller's host gave up (or the request was lost): the buyer's host saw
+/// only an error from the far side. The paid ticket serves the next request,
+/// without a second payment, and is billed with its deposit credited.
 #[tokio::test]
-async fn only_a_refusal_of_the_claiming_attempt_returns_its_ticket() {
+async fn a_request_the_seller_never_served_frees_its_paid_ticket() {
     let f = Fixture::new();
-    paid_unbilled_then_warm(&f).await;
-    assert_eq!(select(&f, false).await.unwrap().decision, Decision::Abstain);
-    let mut sent = refused_route(0);
-    sent["required_admission_failure"] = json!(false);
-    sent["status"] = json!(200);
-    f.buyer.terminal(&sent).await.unwrap();
-    // A later attempt was refused; the first one's request had been sent.
-    f.buyer.terminal(&refused_route(1)).await.unwrap();
-    assert!(
-        !f.buyer
-            .buyer_ready
-            .lock_unpoisoned()
-            .contains(&("seller".to_owned(), "model".to_owned()))
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let id = f.prepare().await;
+    let ready = || Message::Ready { id: id.clone() };
+    f.buyer.channel("seller", ready()).await.unwrap();
+    assert_eq!(claim(&f, EXCHANGE).await, Decision::Abstain);
+    // While that request is in flight, a repeated Ready frees nothing.
+    f.buyer.channel("seller", ready()).await.unwrap();
+    assert_eq!(claim(&f, "concurrent").await, Decision::Deny);
+    let mut failed = refused_route(0);
+    failed["required_admission_failure"] = json!(false);
+    f.buyer.terminal(&failed).await.unwrap();
+    let mut next = selected();
+    next["exchange_id"] = json!("0198c0de-0000-7000-8000-000000000046");
+    let mut channel = Loopback {
+        fixture: &f,
+        fail: false,
+    };
+    let decision = crate::runtime::select_backend(&f.buyer, "seller", &next, &mut channel)
+        .await
+        .unwrap();
+    assert_eq!(decision.decision, Decision::Abstain);
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.seller.gate(&gate("served", "buyer")).unwrap().decision,
+        Decision::Allow
     );
+    let (_, bill) = f
+        .seller
+        .terminal(&terminal(
+            "served",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let Message::Settlement {
+        id: billed,
+        bill: charged,
+    } = &bill
+    else {
+        panic!("not billed: {bill:?}")
+    };
+    assert_eq!(billed, &id);
+    assert!(charged.deposit_msat > 0);
+    f.buyer.channel("seller", bill).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_ready_for_a_ticket_the_exchange_succeeded_with_is_taken_at_its_word() {
+    let f = Fixture::new();
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let id = f.prepare().await;
+    let ready = || Message::Ready { id: id.clone() };
+    f.buyer.channel("seller", ready()).await.unwrap();
+    assert_eq!(claim(&f, EXCHANGE).await, Decision::Abstain);
+    let mut done = refused_route(0);
+    done["required_admission_failure"] = json!(false);
+    done["status"] = json!(200);
+    f.buyer.terminal(&done).await.unwrap();
+    // The ticket stays spent until the seller says it never used it.
+    assert_eq!(claim(&f, "next").await, Decision::Deny);
+    f.buyer.channel("seller", ready()).await.unwrap();
+    assert_eq!(claim(&f, "after").await, Decision::Abstain);
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_admission_recorded_after_its_dispatch_survives_an_undispatch() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let terms = AdmissionTerms {
+        id: "early".into(),
+        model: "model".into(),
+        pricing: f.seller.service.ledger.pricing().unwrap()["model"].clone(),
+        deposit_msat: 0,
+        min_payment_msat: 0,
+    };
+    let to = || crate::dispatch_to("seller", Some(0));
+    f.buyer.lifecycle.payer_dispatched("early", EXCHANGE, to());
+    f.buyer.lifecycle.payer_admitted(&terms, 1000, None);
+    while events.try_recv().is_ok() {}
+    f.buyer.lifecycle.payer_undispatched("early");
+    let again = "0198c0de-0000-7000-8000-000000000046";
+    f.buyer.lifecycle.payer_dispatched("early", again, to());
+    assert_eq!(events.try_recv().unwrap().exchange_id, again);
 }
 
 /// The host answers 503 while the hook still waits for a first deposit: the

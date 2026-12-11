@@ -115,15 +115,17 @@ and the operator-bound operations section of
 [`mesh/docs/plugins/README.md`](https://github.com/Mesh-LLM/mesh-llm/blob/eba2a8ecf/mesh/docs/plugins/README.md)
 at the pinned mesh-llm revision.
 
-The 30000 ms must also hold for every other required hook on `request_received`
-and `backend_selected`: the host gives all hooks of a phase the smallest of their
+The 30000 ms must also hold for every other hook, required or optional, on
+`request_received` and `backend_selected`: the host gives all hooks of a phase the smallest of their
 deadlines. The buyer's hook waits up to 28 s for the seller's `Ready`, which
 takes a peer round trip after a reconnect and a Lightning payment for a first
 deposit, so another plugin's 250 ms deadline answers the caller 503. The host
-only stops waiting: a deposit already being paid still goes out. When the host
-then ends the exchange as refused, the buyer keeps the ticket ready for its next
-request, and a seller's gate still waiting for that exchange spends no ticket on
-it.
+only stops waiting: a deposit already being paid still goes out, and is not paid
+again. A hook still running for an exchange the host has ended spends no ticket,
+on either side. If the buyer had already spent one and the request did not
+succeed, its next request asks the seller for a quote again, and the buyer reuses
+the ticket only if the seller answers `Ready`, which it does only for a ticket it
+never used. The same applies after the buyer restarts.
 
 A hook that fails writes `exchange hook failed: phase=… exchange_id=… reason=…`
 to `error_log`, or to stderr without one.

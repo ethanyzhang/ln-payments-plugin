@@ -1037,12 +1037,11 @@ links each payer event to a seller.
 
 Payer events also carry `target_peer_id` (the seller) and, when the host names
 one, `attempt`, from the `backend_selected` that spent the admission. Retries of
-one exchange share `exchange_id` and differ in these two. When the host refuses
-an attempt's route after the payer spent a ticket on it (another hook failed,
-timed out or denied it), nothing was sent: the ticket is used by a later
-exchange, whose events repeat the same terms and payment under its own
-`exchange_id`. The events already published for the refused exchange are not
-withdrawn.
+one exchange share `exchange_id` and differ in these two. When the request a
+payer spent a ticket on never reached the seller, and the seller says the ticket
+is still unused, a later exchange spends it, and its events repeat the same terms
+and payment under that `exchange_id`. The events already published for the first
+exchange are not withdrawn, so count a payment by its `payment_hash`.
 
 A pay call that does not succeed publishes `input_settlement_unresolved` or
 `output_settlement_unresolved` (`payer_asserted`) with `segment`,
