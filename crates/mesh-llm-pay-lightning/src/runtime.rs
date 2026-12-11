@@ -414,7 +414,7 @@ async fn run_with_setup(
             let mut context = context.owned();
             Box::pin(async move {
                 let engine = engine_of(&slot)
-                    .map_err(|error| mesh_llm_plugin::PluginError::internal(error.to_string()))?;
+                    .map_err(|error| hook_failed(&event, HookStage::Startup, error))?;
                 // Terminal wallet work is detached; it must not consume the hook's deadline.
                 if event["phase"] == "exchange_finished" {
                     tokio::spawn(async move {
@@ -436,26 +436,12 @@ async fn run_with_setup(
                 if event["phase"] == "backend_selected"
                     && let Some(peer) = event["target_peer_id"].as_str()
                 {
-                    let model = event["model"].as_str().unwrap_or_default();
-                    if let Some(decision) = engine.buyer_refusal(peer, model).await {
-                        return Ok(decision);
-                    }
-                    // Rates already refused above the ceiling: answer at once,
-                    // before any quote or deposit.
-                    if let Some(decision) = engine.rate_refusal(peer, model).map_err(|error| {
-                        mesh_llm_plugin::PluginError::internal(error.to_string())
-                    })? {
-                        return Ok(decision);
-                    }
-                    let result = buyer_dispatch(&engine, peer, &event, &mut context).await;
-                    return result.map_err(|error| {
-                        mesh_llm_plugin::PluginError::internal(error.to_string())
-                    });
+                    return select_backend(&engine, peer, &event, &mut context).await;
                 }
                 let decision = engine
                     .gate_wait(&event, std::time::Duration::from_secs(28))
                     .await
-                    .map_err(|error| mesh_llm_plugin::PluginError::internal(error.to_string()))?;
+                    .map_err(|error| hook_failed(&event, HookStage::SellerGate, error))?;
                 if decision.decision
                     == mesh_llm_plugin::openai_exchange::OpenAiAdmissionDecision::Allow
                 {
@@ -472,35 +458,161 @@ async fn run_with_setup(
     PluginRuntime::run(plugin).await
 }
 
+/// Where the exchange hook failed: the only detail of an error its log line
+/// carries, since an error's own text may quote payment data.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HookStage {
+    Startup,
+    SellerGate,
+    RateCheck,
+    Model,
+    Handshake,
+    HandshakeDeadline,
+    Send,
+    Dispatch,
+}
+
+impl HookStage {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Startup => "not_initialized",
+            Self::SellerGate => "seller_gate",
+            Self::RateCheck => "rate_check",
+            Self::Model => "invalid_model",
+            Self::Handshake => "handshake",
+            Self::HandshakeDeadline => "handshake_deadline",
+            Self::Send => "channel_send",
+            Self::Dispatch => "dispatch",
+        }
+    }
+}
+
+/// The error-log line for a failed exchange hook: nothing from the peer or the
+/// error itself, only the host's exchange ID, the phase and a fixed reason.
+pub(crate) fn hook_error_line(
+    event: &serde_json::Value,
+    stage: HookStage,
+    error: &anyhow::Error,
+) -> String {
+    let phase = match event["phase"].as_str() {
+        Some("request_received") => "request_received",
+        Some("backend_selected") => "backend_selected",
+        Some("exchange_finished") => "exchange_finished",
+        _ => "unknown",
+    };
+    let exchange = event["exchange_id"]
+        .as_str()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .unwrap_or("unknown");
+    let ledger = if error.chain().any(|cause| cause.is::<rusqlite::Error>()) {
+        " cause=ledger"
+    } else {
+        ""
+    };
+    format!(
+        "exchange hook failed: phase={phase} exchange_id={exchange} reason={}{ledger}",
+        stage.reason()
+    )
+}
+
+/// Record why a hook is about to fail: the host answers its caller 503 and
+/// says nothing about the cause.
+fn hook_failed(
+    event: &serde_json::Value,
+    stage: HookStage,
+    error: anyhow::Error,
+) -> mesh_llm_plugin::PluginError {
+    record_error(&anyhow::anyhow!(hook_error_line(event, stage, &error)));
+    mesh_llm_plugin::PluginError::internal(error.to_string())
+}
+
+/// The channel a buyer's hook asks its seller on; the plugin context, or a
+/// test's loopback.
+pub(crate) trait QuoteChannel: Send {
+    fn send_quote(
+        &mut self,
+        peer: &str,
+        message: &Message,
+        quote: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+impl QuoteChannel for PluginContext<'_> {
+    async fn send_quote(&mut self, peer: &str, message: &Message, quote: &str) -> Result<()> {
+        send_correlated(self, peer, message, quote).await
+    }
+}
+
+/// The buyer's answer to `backend_selected` for a remote backend.
+pub(crate) async fn select_backend(
+    engine: &Engine,
+    peer: &str,
+    event: &serde_json::Value,
+    channel: &mut impl QuoteChannel,
+) -> std::result::Result<
+    mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision,
+    mesh_llm_plugin::PluginError,
+> {
+    let model = event["model"].as_str().unwrap_or_default();
+    if let Some(decision) = engine.buyer_refusal(peer, model).await {
+        return Ok(decision);
+    }
+    // Rates already refused above the ceiling: answer at once, before any
+    // quote or deposit.
+    if let Some(decision) = engine
+        .rate_refusal(peer, model)
+        .map_err(|error| hook_failed(event, HookStage::RateCheck, error))?
+    {
+        return Ok(decision);
+    }
+    buyer_dispatch(engine, peer, event, channel)
+        .await
+        .map_err(|(stage, error)| hook_failed(event, stage, error))
+}
+
 /// Buyer: refresh the selected seller and wait for its authenticated Ready.
 async fn buyer_dispatch(
     engine: &Engine,
     peer: &str,
     event: &serde_json::Value,
-    context: &mut PluginContext<'_>,
-) -> Result<mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision> {
-    let model = event["model"].as_str().context("selected model missing")?;
+    channel: &mut impl QuoteChannel,
+) -> std::result::Result<
+    mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision,
+    (HookStage, anyhow::Error),
+> {
     // A name a seller would drop from a Hello can never be quoted: fail now, not after the wait.
-    anyhow::ensure!(
-        model.len() <= super::MODEL_NAME_BYTES,
-        "selected model name is too long"
-    );
+    let model = event["model"]
+        .as_str()
+        .context("selected model missing")
+        .and_then(|model| {
+            anyhow::ensure!(
+                model.len() <= super::MODEL_NAME_BYTES,
+                "selected model name is too long"
+            );
+            Ok(model)
+        })
+        .map_err(|error| (HookStage::Model, error))?;
     let deadline = std::time::Duration::from_secs(28);
     let until = tokio::time::Instant::now() + deadline;
     let quote = uuid::Uuid::new_v4().to_string();
     let quote_asked = tokio::time::timeout_at(until, async {
         let mut quote_asked = false;
-        for message in engine.peer_up_for(peer, Some(model)).await? {
+        for message in engine
+            .peer_up_for(peer, Some(model))
+            .await
+            .map_err(|error| (HookStage::Handshake, error))?
+        {
             quote_asked |= matches!(message, super::Message::Quote);
-            if let Err(error) = send_correlated(context, peer, &message, &quote).await {
+            if let Err(error) = channel.send_quote(peer, &message, &quote).await {
                 engine.peer_down(peer);
-                return Err(error);
+                return Err((HookStage::Send, error));
             }
         }
-        Ok::<_, anyhow::Error>(quote_asked)
+        Ok::<_, (HookStage, anyhow::Error)>(quote_asked)
     })
     .await
-    .context("seller handshake deadline exceeded")??;
+    .context("seller handshake deadline exceeded")
+    .map_err(|error| (HookStage::HandshakeDeadline, error))??;
     let remaining = until.saturating_duration_since(tokio::time::Instant::now());
     wait_for_dispatch(
         engine,
@@ -511,6 +623,7 @@ async fn buyer_dispatch(
         remaining,
     )
     .await
+    .map_err(|error| (HookStage::Dispatch, error))
 }
 
 /// Wait for the ticket, naming the host's exchange and attempt from `event`.
@@ -523,10 +636,7 @@ pub(crate) async fn wait_for_dispatch(
     deadline: std::time::Duration,
 ) -> Result<mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision> {
     let exchange = event["exchange_id"].as_str();
-    // Absent from older hosts.
-    let attempt = event["attempt"]
-        .as_u64()
-        .and_then(|attempt| u32::try_from(attempt).ok());
+    let attempt = super::host_attempt(event);
     engine
         .buyer_wait_for(peer, model, exchange, attempt, quote, deadline)
         .await

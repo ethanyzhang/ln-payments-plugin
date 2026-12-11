@@ -552,6 +552,8 @@ struct EarlyDispatch {
 struct PayerState {
     /// Admissions recorded and waiting for the exchange they are spent on.
     admitted: BoundedMap<PayerAdmission>,
+    /// Dispatched admissions, kept in case the dispatch is withdrawn.
+    spent: BoundedMap<PayerAdmission>,
     /// Admissions dispatched before they were recorded.
     early: BoundedMap<EarlyDispatch>,
     /// Admission ID to its observed exchange, until its final settlement.
@@ -841,6 +843,7 @@ impl Lifecycle {
             // follow these.
             self.emit(dispatched_events(&exchange, &admission));
             payer.bound.insert(id, exchange);
+            payer.spent.insert(id, admission);
             return;
         }
         payer.early.insert(
@@ -852,6 +855,18 @@ impl Lifecycle {
                 final_unresolved: None,
             },
         );
+    }
+
+    /// Payer: the host refused the exchange `id` was dispatched on before
+    /// sending it. The next dispatch publishes its events under its own
+    /// exchange.
+    pub fn payer_undispatched(&self, id: &str) {
+        let mut payer = lock_unpoisoned(&self.payer);
+        payer.early.remove(id);
+        payer.bound.remove(id);
+        if let Some(admission) = payer.spent.remove(id) {
+            payer.admitted.insert(id, admission);
+        }
     }
 
     /// Payer: the final's pay call for `id` ended without succeeding. The

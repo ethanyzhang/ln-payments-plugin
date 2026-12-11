@@ -4442,3 +4442,283 @@ async fn a_seller_whose_first_reply_is_a_refusal_is_not_taken_for_free() {
     assert!(f.buyer.known.lock().unwrap().contains("seller"));
     assert!(!f.buyer.free_peers.lock().unwrap().contains("seller"));
 }
+
+/// The buyer hook's channel, wired straight to the fixture's seller: every
+/// message and reply is delivered before `send_quote` returns.
+struct Loopback<'a> {
+    fixture: &'a Fixture,
+    fail: bool,
+}
+impl crate::runtime::QuoteChannel for Loopback<'_> {
+    async fn send_quote(&mut self, _: &str, message: &Message, quote: &str) -> Result<()> {
+        ensure!(!self.fail, "fixture channel is down");
+        let message: Message = serde_json::from_value(serde_json::to_value(message)?)?;
+        deliver(self.fixture, vec![message], quote).await;
+        Ok(())
+    }
+}
+/// Carry `to_seller` and every reply it causes until both sides are quiet.
+async fn deliver(f: &Fixture, mut to_seller: Vec<Message>, quote: &str) {
+    while !to_seller.is_empty() {
+        let mut back = vec![];
+        for message in to_seller {
+            for reply in f
+                .seller
+                .channel_correlated("buyer", message, quote)
+                .await
+                .unwrap()
+            {
+                back.extend(
+                    f.buyer
+                        .channel_correlated("seller", reply, quote)
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        to_seller = back;
+    }
+}
+const EXCHANGE: &str = "0198c0de-0000-7000-8000-000000000045";
+fn selected() -> Value {
+    json!({"phase":"backend_selected","observation_point":"backend_dispatch","model":"model","target_peer_id":"seller","exchange_id":EXCHANGE,"attempt":0})
+}
+async fn select(f: &Fixture, fail: bool) -> Option<OpenAiExchangeDecision> {
+    let mut channel = Loopback { fixture: f, fail };
+    crate::runtime::select_backend(&f.buyer, "seller", &selected(), &mut channel)
+        .await
+        .ok()
+}
+/// The state issue #45 reports: the buyer paid a deposit for a request the
+/// seller dispatched and never billed, and holds a ready zero-deposit ticket.
+async fn paid_unbilled_then_warm(f: &Fixture) {
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    f.dispatch().await;
+    let first = gate("unbilled", "buyer");
+    assert_eq!(f.seller.gate(&first).unwrap().decision, Decision::Allow);
+    let (_, refill) = f.seller.replenish(&first).await.unwrap().unwrap();
+    for reply in refill {
+        let paid = f.buyer.channel("seller", reply).await.unwrap();
+        deliver(f, paid, "").await;
+    }
+}
+
+#[tokio::test]
+async fn a_warm_request_dispatches_while_an_earlier_paid_one_is_unbilled() {
+    let f = Fixture::new();
+    paid_unbilled_then_warm(&f).await;
+    assert_eq!(select(&f, false).await.unwrap().decision, Decision::Abstain);
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_reconnect_with_an_unbilled_payment_dispatches_the_warm_ticket() {
+    let f = Fixture::new();
+    paid_unbilled_then_warm(&f).await;
+    f.buyer.peer_down("seller");
+    assert_eq!(select(&f, false).await.unwrap().decision, Decision::Abstain);
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failed_send_errors_and_the_next_request_recovers() {
+    let f = Fixture::new();
+    paid_unbilled_then_warm(&f).await;
+    f.buyer.peer_down("seller");
+    assert!(select(&f, true).await.is_none());
+    assert_eq!(select(&f, false).await.unwrap().decision, Decision::Abstain);
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failed_dispatch_record_keeps_the_ready_ticket_for_a_retry() {
+    let f = Fixture::new();
+    paid_unbilled_then_warm(&f).await;
+    let db = rusqlite::Connection::open(f._buyer_dir.path().join("payments.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_dispatch BEFORE INSERT ON settings
+         WHEN NEW.key LIKE 'metered-dispatched/%'
+         BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+    )
+    .unwrap();
+    assert!(select(&f, false).await.is_none());
+    db.execute_batch("DROP TRIGGER refuse_dispatch").unwrap();
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_hook_error_line_names_the_exchange_and_nothing_secret() {
+    let secrets = [
+        "lnbc1-sentinel-invoice",
+        "sentinel-preimage",
+        "sentinel-key",
+    ];
+    let error = anyhow::anyhow!("{}", secrets.join(" "));
+    let mut event = selected();
+    event["body"] = json!(secrets.join(" "));
+    let line = crate::runtime::hook_error_line(&event, crate::runtime::HookStage::Send, &error);
+    assert_eq!(
+        line,
+        format!(
+            "exchange hook failed: phase=backend_selected exchange_id={EXCHANGE} reason=channel_send"
+        )
+    );
+    // A host value that is not an ID is not copied into the log.
+    event["exchange_id"] = json!(secrets[0]);
+    let ledger = anyhow::Error::new(rusqlite::Error::QueryReturnedNoRows).context(secrets[1]);
+    let line =
+        crate::runtime::hook_error_line(&event, crate::runtime::HookStage::Dispatch, &ledger);
+    assert_eq!(
+        line,
+        "exchange hook failed: phase=backend_selected exchange_id=unknown reason=dispatch cause=ledger"
+    );
+}
+
+/// The buyer host's terminal for an exchange whose route it refused.
+fn refused_route(attempt: u32) -> Value {
+    json!({"phase":"exchange_finished","ingress_observation_point":"gateway_ingress","exchange_id":EXCHANGE,"attempt":attempt,"required_admission_failure":true,"admission_denied":false,"status":503})
+}
+
+#[tokio::test]
+async fn a_ticket_claimed_for_a_refused_route_serves_the_next_request() {
+    let f = Fixture::new();
+    paid_unbilled_then_warm(&f).await;
+    let mut events = f.buyer.lifecycle.capture();
+    // The hook allows, then the host refuses the route: another hook ran out
+    // of time, so the seller never sees this request.
+    assert_eq!(select(&f, false).await.unwrap().decision, Decision::Abstain);
+    assert!(f.buyer.terminal(&refused_route(0)).await.unwrap().is_none());
+    while events.try_recv().is_ok() {}
+    let mut next = selected();
+    next["exchange_id"] = json!("0198c0de-0000-7000-8000-000000000046");
+    let mut channel = Loopback {
+        fixture: &f,
+        fail: false,
+    };
+    let decision = crate::runtime::select_backend(&f.buyer, "seller", &next, &mut channel)
+        .await
+        .unwrap();
+    assert_eq!(decision.decision, Decision::Abstain);
+    // The ticket's events now name the exchange that spends it.
+    assert_eq!(
+        events.try_recv().unwrap().exchange_id,
+        "0198c0de-0000-7000-8000-000000000046"
+    );
+    // The seller spends the admission it held open, and bills it.
+    assert_eq!(
+        f.seller.gate(&gate("next", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+    let (_, bill) = f
+        .seller
+        .terminal(&terminal(
+            "next",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller", bill).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_refusal_of_the_claiming_attempt_returns_its_ticket() {
+    let f = Fixture::new();
+    paid_unbilled_then_warm(&f).await;
+    assert_eq!(select(&f, false).await.unwrap().decision, Decision::Abstain);
+    let mut sent = refused_route(0);
+    sent["required_admission_failure"] = json!(false);
+    sent["status"] = json!(200);
+    f.buyer.terminal(&sent).await.unwrap();
+    // A later attempt was refused; the first one's request had been sent.
+    f.buyer.terminal(&refused_route(1)).await.unwrap();
+    assert!(
+        !f.buyer
+            .buyer_ready
+            .lock_unpoisoned()
+            .contains(&("seller".to_owned(), "model".to_owned()))
+    );
+}
+
+/// The host answers 503 while the hook still waits for a first deposit: the
+/// payment still goes out, and the paid ticket must not be spent on the dead
+/// request.
+#[tokio::test]
+async fn a_deposit_paid_after_the_host_gave_up_stays_ready_for_the_next_request() {
+    let f = Fixture::new();
+    let waiting = f.buyer.buyer_wait_for(
+        "seller",
+        "model",
+        Some(EXCHANGE),
+        Some(0),
+        None,
+        std::time::Duration::from_secs(5),
+    );
+    let host = async {
+        tokio::task::yield_now().await;
+        f.buyer.terminal(&refused_route(0)).await.unwrap();
+        let id = f.prepare().await;
+        f.buyer
+            .channel("seller", Message::Ready { id })
+            .await
+            .unwrap();
+    };
+    let (decision, ()) = tokio::join!(waiting, host);
+    assert_eq!(decision.unwrap().status, Some(402));
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.buyer
+            .buyer_wait("seller", "model", None, std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Abstain
+    );
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+}
+
+/// The seller's host gives up while the gate still waits for a deposit: the
+/// ticket that then arrives must not be spent on the dead exchange, which
+/// will never report usage again (issue #45's paid, never billed admissions).
+#[tokio::test]
+async fn a_gate_still_waiting_when_the_exchange_ends_spends_no_ticket() {
+    let f = Fixture::new();
+    // The seller knows the buyer once it has been asked for a quote.
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let event = gate("dead", "buyer");
+    let waiting = f
+        .seller
+        .gate_wait(&event, std::time::Duration::from_secs(5));
+    let host = async {
+        tokio::task::yield_now().await;
+        let mut ended = terminal("dead", Value::Null);
+        ended["required_admission_failure"] = json!(true);
+        assert!(f.seller.terminal(&ended).await.unwrap().is_none());
+        let paid = f
+            .buyer
+            .channel("seller", admission)
+            .await
+            .unwrap()
+            .remove(0);
+        f.seller.channel("buyer", paid).await.unwrap();
+    };
+    let (decision, ()) = tokio::join!(waiting, host);
+    assert_eq!(decision.unwrap().status, Some(402));
+    assert_eq!(
+        f.seller.gate(&gate("next", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+}

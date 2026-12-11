@@ -481,6 +481,16 @@ impl Ledger {
         self.set_setting(&format!("metered-dispatched/{id}"), "1")
     }
 
+    /// Withdraw [`Self::mark_metered_dispatched`] for a request the buyer's
+    /// own host refused before sending it, so its admission can still be used.
+    pub fn unmark_metered_dispatched(&self, id: &str) -> Result<()> {
+        self.lock()?.execute(
+            "DELETE FROM settings WHERE key=?1",
+            [format!("metered-dispatched/{id}")],
+        )?;
+        Ok(())
+    }
+
     /// Whether an inference request was durably dispatched for admission `id`.
     pub fn is_metered_dispatched(&self, id: &str) -> Result<bool> {
         Ok(self

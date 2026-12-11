@@ -107,6 +107,22 @@ impl Recent<()> {
     }
 }
 
+/// What the buyer knows of one exchange's routes. Attempts are the host's.
+#[derive(Default)]
+struct Route {
+    claimed: Option<Claim>,
+    /// The attempt whose route the host refused.
+    refused: Option<Option<u32>>,
+}
+
+/// A ready ticket spent on an attempt.
+struct Claim {
+    attempt: Option<u32>,
+    peer: String,
+    model: String,
+    id: String,
+}
+
 pub const CHANNEL: &str = "pay.ln.v1";
 /// Bound on peers whose wanted-model sets are remembered in memory.
 const WANTED_PEERS: usize = 1024;
@@ -309,6 +325,12 @@ const PERIODIC_RECOVER_CAP: std::time::Duration = std::time::Duration::from_secs
 const MAX_PERIODIC_RECOVER_ATTEMPTS: u32 = 8;
 
 pub struct Engine {
+    /// Seller: exchanges that ended without a ticket, so a gate still waiting
+    /// for one spends none on them.
+    ended: std::sync::Mutex<Recent<()>>,
+    /// Buyer: by exchange ID, the ticket claimed for it and whether the host
+    /// then refused its route.
+    routes: std::sync::Mutex<Recent<Route>>,
     known: std::sync::Mutex<Recent<()>>,
     /// Per-peer quote lock so one strike-blocked peer never stalls honest buyers.
     quote_locks: std::sync::Mutex<
@@ -399,6 +421,8 @@ impl Engine {
         directory: &std::path::Path,
     ) -> Result<Self> {
         Ok(Self {
+            ended: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
+            routes: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             known: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             quote_locks: Default::default(),
             deposit_failed_times: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
@@ -1952,6 +1976,10 @@ impl Engine {
             if let Some(refusal) = self.rate_refusal(peer, model)? {
                 return Ok(refusal);
             }
+            // The host may stop waiting while this hook still runs.
+            if exchange.is_some_and(|exchange| self.route_is_refused(exchange, attempt)) {
+                return Ok(payment_required());
+            }
             if let Some(id) = self.pop_ready_ticket(&key) {
                 // The policy may have changed while this request waited for
                 // Ready: claim the ticket only if buying is still permitted.
@@ -1967,11 +1995,32 @@ impl Engine {
                     self.push_ready_ticket_front(key, id);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
                 }
+                // Held across the claim, so a refusal either stops it or
+                // finds it.
+                let mut routes = self.routes.lock_unpoisoned();
+                if exchange
+                    .and_then(|exchange| routes.get(exchange))
+                    .is_some_and(|route| route.refused == Some(attempt))
+                {
+                    self.push_ready_ticket_front(key, id);
+                    return Ok(payment_required());
+                }
+                // Unrecorded, the ticket stays ready: dropped here, its Ready
+                // would be ignored as seen and every retry would wait for nothing.
+                if let Err(error) = self.service.ledger.mark_metered_dispatched(&id) {
+                    self.push_ready_ticket_front(key, id);
+                    return Err(error);
+                }
                 self.release_buyer_admission(peer, model, &id);
-                self.service.ledger.mark_metered_dispatched(&id)?;
                 if let Some(exchange) = exchange {
                     self.lifecycle
                         .payer_dispatched(&id, exchange, dispatch_to(peer, attempt));
+                    routes.touch(exchange, Route::default).claimed = Some(Claim {
+                        attempt,
+                        peer: peer.to_owned(),
+                        model: model.to_owned(),
+                        id,
+                    });
                 }
                 return Ok(OpenAiExchangeDecision::default());
             }
@@ -2014,6 +2063,38 @@ impl Engine {
             }
         }
     }
+    fn route_is_refused(&self, exchange: &str, attempt: Option<u32>) -> bool {
+        self.routes
+            .lock_unpoisoned()
+            .get(exchange)
+            .is_some_and(|route| route.refused == Some(attempt))
+    }
+    /// Buyer: the host ended an exchange without sending its last attempt's
+    /// request: a required hook failed or ran out of time, or one denied it. A
+    /// ticket claimed for that attempt was never used, and the seller still
+    /// holds its admission open, so it is ready again for the next request.
+    /// Left spent, the seller would offer only that admission and this node
+    /// would ignore it.
+    fn release_refused_route(&self, event: &Value) -> Result<()> {
+        let refused = event["required_admission_failure"] == true
+            || (event["admission_denied"] == true
+                && matches!(event["status"].as_u64(), Some(402 | 403)));
+        let Some(exchange) = event["exchange_id"].as_str().filter(|_| refused) else {
+            return Ok(());
+        };
+        let attempt = host_attempt(event);
+        let mut routes = self.routes.lock_unpoisoned();
+        let route = routes.touch(exchange, Route::default);
+        route.refused = Some(attempt);
+        if let Some(claim) = route.claimed.take_if(|claim| claim.attempt == attempt) {
+            self.service.ledger.unmark_metered_dispatched(&claim.id)?;
+            self.lifecycle.payer_undispatched(&claim.id);
+            self.push_ready_ticket_front((claim.peer, claim.model), claim.id);
+        }
+        drop(routes);
+        self.changed.notify_waiters();
+        Ok(())
+    }
     fn try_enter_gate_wait(&self, peer: &str, ticketless: bool) -> Option<GateWaiterGuard<'_>> {
         let mut waiters = self.gate_waiters.lock_unpoisoned();
         let peer_count = waiters.per_peer.get(peer).copied().unwrap_or(0);
@@ -2054,6 +2135,12 @@ impl Engine {
             notified.as_mut().enable();
             let decision = self.gate(event)?;
             if decision.status != Some(402) {
+                return Ok(decision);
+            }
+            if event["exchange_id"]
+                .as_str()
+                .is_some_and(|exchange| self.ended.lock_unpoisoned().contains(exchange))
+            {
                 return Ok(decision);
             }
             let Some(peer) = event["requested_by_node_id"].as_str() else {
@@ -2156,10 +2243,21 @@ impl Engine {
         let exchange = event["exchange_id"]
             .as_str()
             .context("exchange id missing")?;
+        // Held across the consume, so an exchange's end either stops it or
+        // finds the ticket it spent.
+        let ended = self.ended.lock_unpoisoned();
+        let consumed = match peer {
+            Some(peer) => {
+                !ended.contains(exchange)
+                    && self.service.ledger.metered_unpaid_finals(peer)?
+                        < mesh_llm_payments::ledger::metered::STRIKE_LIMIT
+                    && self.tickets.consume(peer, model, exchange)?
+            }
+            None => false,
+        };
+        drop(ended);
         if let Some(peer) = peer
-            && self.service.ledger.metered_unpaid_finals(peer)?
-                < mesh_llm_payments::ledger::metered::STRIKE_LIMIT
-            && self.tickets.consume(peer, model, exchange)?
+            && consumed
         {
             self.provider_dispatched(exchange)?;
             if let Some((_, id)) = self.tickets.exchange(exchange)? {
@@ -2196,16 +2294,27 @@ impl Engine {
         Ok(())
     }
     pub async fn terminal(&self, event: &Value) -> Result<Option<(String, Message)>> {
-        if event["phase"] != "exchange_finished"
-            || event["ingress_observation_point"] != "serving_host_ingress"
-        {
+        if event["phase"] != "exchange_finished" {
+            return Ok(None);
+        }
+        if event["ingress_observation_point"] != "serving_host_ingress" {
+            self.release_refused_route(event)?;
             return Ok(None);
         }
         let exchange = event["exchange_id"]
             .as_str()
             .context("exchange id missing")?;
-        let active = self.tickets.exchange(exchange)?;
+        let active = {
+            let mut ended = self.ended.lock_unpoisoned();
+            let active = self.tickets.exchange(exchange)?;
+            if active.is_none() {
+                ended.insert(exchange);
+            }
+            active
+        };
         let Some((peer, id)) = active else {
+            // Wake a gate still waiting for this exchange, so it stops.
+            self.changed.notify_waiters();
             return Ok(None);
         };
         let _inflight_guard = InflightExchangeGuard {
@@ -2242,6 +2351,13 @@ fn unresolved_outcome(state: Option<&str>) -> Option<Outcome> {
         Some("pending") => Some(Outcome::Uncertain),
         _ => None,
     }
+}
+
+/// The host's number for this dispatch; absent from older hosts.
+fn host_attempt(event: &Value) -> Option<u32> {
+    event["attempt"]
+        .as_u64()
+        .and_then(|attempt| u32::try_from(attempt).ok())
 }
 
 fn dispatch_to(peer: &str, attempt: Option<u32>) -> Dispatch {
