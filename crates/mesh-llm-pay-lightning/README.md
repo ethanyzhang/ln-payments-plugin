@@ -129,8 +129,9 @@ which the seller sends only for a ticket it readied and never used; an earlier
 `Ready` arriving late frees nothing. A seller that does not answer this way leaves
 the ticket spent. The same question is asked after the buyer restarts.
 The seller can answer before it has seen the old request: that request then
-uses the ticket, and the buyer refuses its bill until a later request has spent
-the ticket again.
+uses the ticket, the buyer refuses its bill until a later request has spent the
+ticket again, and that exchange's lifecycle events name the wrong exchange
+([#47](https://github.com/Mesh-LLM/ln-payments-plugin/issues/47)).
 
 A hook that fails writes `exchange hook failed: phase=… exchange_id=… reason=…`
 to `error_log`, or to stderr without one.

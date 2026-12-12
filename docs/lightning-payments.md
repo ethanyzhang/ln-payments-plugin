@@ -163,7 +163,12 @@ A Lightning Payments seller also answers `Recover` with `Ready` for a ticket it
 has readied and never used. A payer that spent such a ticket on an exchange that
 did not succeed sends `Recover` with a fresh envelope correlation ID, and reuses
 the ticket only on a `Ready` that echoes it, so a `Ready` sent before the seller
-used the ticket cannot return it.
+used the ticket cannot return it. One race remains: the seller can answer before
+it has seen the old request, which then uses the ticket. The payer refuses that
+bill until a later request has spent the ticket again, and that exchange's
+lifecycle events name the wrong exchange. Closing it needs a protocol change that
+binds a ticket to one attempt
+([#47](https://github.com/Mesh-LLM/ln-payments-plugin/issues/47)).
 
 Prices and counts are the provider's claims. Proof of correct inference,
 refunds and encrypted output are not implemented. The supported endpoints are
