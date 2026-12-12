@@ -123,9 +123,11 @@ deposit, so another plugin's 250 ms deadline answers the caller 503. The host
 only stops waiting: a deposit already being paid still goes out, and is not paid
 again. A hook still running for an exchange the host has ended spends no ticket,
 on either side. If the buyer had already spent one and the request did not
-succeed, its next request asks the seller for a quote again, and the buyer reuses
-the ticket only if the seller answers `Ready`, which it does only for a ticket it
-never used. The same applies after the buyer restarts.
+succeed, its next request asks the seller about it with `Recover`, and the buyer
+reuses the ticket only on a `Ready` that echoes that message's correlation ID,
+which the seller sends only for a ticket it readied and never used; an earlier
+`Ready` arriving late frees nothing. A seller that does not answer this way leaves
+the ticket spent. The same question is asked after the buyer restarts.
 
 A hook that fails writes `exchange hook failed: phase=… exchange_id=… reason=…`
 to `error_log`, or to stderr without one.

@@ -4457,23 +4457,31 @@ impl crate::runtime::QuoteChannel for Loopback<'_> {
         Ok(())
     }
 }
-/// Carry `to_seller` and every reply it causes until both sides are quiet.
-async fn deliver(f: &Fixture, mut to_seller: Vec<Message>, quote: &str) {
+/// Carry `to_seller` and every reply it causes until both sides are quiet,
+/// with the correlation IDs the runtime would give them.
+async fn deliver(f: &Fixture, to_seller: Vec<Message>, quote: &str) {
+    let mut to_seller: Vec<(Message, String)> = to_seller
+        .into_iter()
+        .map(|message| (message, quote.to_owned()))
+        .collect();
     while !to_seller.is_empty() {
         let mut back = vec![];
-        for message in to_seller {
+        for (message, quote) in to_seller {
             for reply in f
                 .seller
-                .channel_correlated("buyer", message, quote)
+                .channel_correlated("buyer", message, &quote)
                 .await
                 .unwrap()
             {
-                back.extend(
-                    f.buyer
-                        .channel_correlated("seller", reply, quote)
-                        .await
-                        .unwrap(),
-                );
+                for message in f
+                    .buyer
+                    .channel_correlated("seller", reply, &quote)
+                    .await
+                    .unwrap()
+                {
+                    let quote = f.buyer.correlation(&message, &quote);
+                    back.push((message, quote));
+                }
             }
         }
         to_seller = back;
@@ -4697,23 +4705,103 @@ async fn a_request_the_seller_never_served_frees_its_paid_ticket() {
     f.buyer.channel("seller", bill).await.unwrap();
 }
 
+/// A `Ready` the seller sent before it used the ticket can arrive after the
+/// buyer's exchange ended: only one answering a later `Recover` frees it.
 #[tokio::test]
-async fn a_ready_for_a_ticket_the_exchange_succeeded_with_is_taken_at_its_word() {
+async fn a_late_ready_does_not_free_a_ticket_the_seller_used() {
     let f = Fixture::new();
     f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
     let id = f.prepare().await;
     let ready = || Message::Ready { id: id.clone() };
     f.buyer.channel("seller", ready()).await.unwrap();
     assert_eq!(claim(&f, EXCHANGE).await, Decision::Abstain);
-    let mut done = refused_route(0);
-    done["required_admission_failure"] = json!(false);
-    done["status"] = json!(200);
-    f.buyer.terminal(&done).await.unwrap();
-    // The ticket stays spent until the seller says it never used it.
-    assert_eq!(claim(&f, "next").await, Decision::Deny);
-    f.buyer.channel("seller", ready()).await.unwrap();
-    assert_eq!(claim(&f, "after").await, Decision::Abstain);
+    assert_eq!(
+        f.seller.gate(&gate("served", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+    let mut failed = refused_route(0);
+    failed["required_admission_failure"] = json!(false);
+    f.buyer.terminal(&failed).await.unwrap();
+    f.buyer
+        .channel_correlated("seller", ready(), "sent-earlier")
+        .await
+        .unwrap();
+    assert_eq!(claim(&f, "late").await, Decision::Deny);
+    // Asked now, the seller does not call a used ticket ready.
+    let ask = Message::Recover { id: id.clone() };
+    let quote = f.buyer.correlation(&ask, "");
+    assert!(!quote.is_empty());
+    let answer = f
+        .seller
+        .channel_correlated("buyer", ask, &quote)
+        .await
+        .unwrap();
+    assert!(!answer.iter().any(|m| matches!(m, Message::Ready { .. })));
+}
+
+/// A buyer that restarted no longer knows which exchange spent the ticket: the
+/// reconnect asks the seller, whose `Ready` frees it, without a new payment.
+#[tokio::test]
+async fn a_reconnect_frees_a_spent_ticket_the_seller_never_used() {
+    let f = Fixture::new();
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(claim(&f, EXCHANGE).await, Decision::Abstain);
+    f.buyer.dispatches.lock().unwrap().held.remove(&id);
+    f.buyer.peer_down("seller");
+    let messages = f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    for message in messages {
+        let quote = f.buyer.correlation(&message, "reconnect");
+        deliver(&f, vec![message], &quote).await;
+    }
+    assert_eq!(claim(&f, "next").await, Decision::Abstain);
     assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_repeated_ready_queues_its_ticket_once() {
+    let f = Fixture::new();
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let id = f.prepare().await;
+    let ready = || Message::Ready { id: id.clone() };
+    f.buyer.channel("seller", ready()).await.unwrap();
+    // As two deliveries racing past the seen check would.
+    f.buyer.ready_seen.lock().unwrap().remove(&id);
+    f.buyer.channel("seller", ready()).await.unwrap();
+    let queued: usize = f
+        .buyer
+        .ready_ids
+        .lock()
+        .unwrap()
+        .values()
+        .map(|queue| queue.len())
+        .sum();
+    assert_eq!(queued, 1);
+}
+
+#[tokio::test]
+async fn a_recover_does_not_ready_a_ticket_whose_deposit_is_unpaid() {
+    let f = Fixture::new();
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let Message::Admission { terms, .. } = admission else {
+        panic!("not admission")
+    };
+    assert!(terms.deposit_msat > 0);
+    let replies = f
+        .seller
+        .channel("buyer", Message::Recover { id: terms.id })
+        .await
+        .unwrap();
+    assert!(replies.is_empty(), "{replies:?}");
 }
 
 #[test]

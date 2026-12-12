@@ -33,6 +33,14 @@ impl Tickets {
         ensure!(changed == 1, "ticket consumed or unknown");
         Ok(())
     }
+    /// Whether ticket `id` is ready and no exchange has used it.
+    pub fn is_ready(&self, id: &str, peer: &str) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1 AND peer=?2 AND ready=1 AND exchange IS NULL)",
+            params![id, peer],
+            |r| r.get(0),
+        )?)
+    }
     pub fn consume(&self, peer: &str, model: &str, exchange: &str) -> Result<bool> {
         let mut db = self.lock();
         let tx = db.transaction()?;

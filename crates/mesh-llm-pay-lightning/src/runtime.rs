@@ -345,7 +345,8 @@ async fn run_with_setup(
                             .channel_correlated(&message.source_peer_id, message_body, quote)
                             .await?
                         {
-                            send_correlated(&mut context, &message.source_peer_id, &reply, quote)
+                            let quote = engine.correlation(&reply, quote);
+                            send_correlated(&mut context, &message.source_peer_id, &reply, &quote)
                                 .await?;
                         }
                         if let Some(id) = ready
@@ -390,8 +391,10 @@ async fn run_with_setup(
                     tokio::spawn(async move {
                         let result: Result<()> = async {
                             for message in engine.peer_up(&peer.peer_id).await? {
+                                let quote = engine.correlation(&message, "");
                                 if let Err(error) =
-                                    send(&mut context, &peer.peer_id, &message).await
+                                    send_correlated(&mut context, &peer.peer_id, &message, &quote)
+                                        .await
                                 {
                                     engine.peer_down(&peer.peer_id);
                                     return Err(error);
@@ -603,6 +606,7 @@ async fn buyer_dispatch(
             .map_err(|error| (HookStage::Handshake, error))?
         {
             quote_asked |= matches!(message, super::Message::Quote);
+            let quote = engine.correlation(&message, &quote);
             if let Err(error) = channel.send_quote(peer, &message, &quote).await {
                 engine.peer_down(peer);
                 return Err((HookStage::Send, error));
@@ -710,7 +714,12 @@ pub(crate) fn reconcile_buyer_loop(
                         for (peer, message) in messages {
                             match tokio::time::timeout(
                                 std::time::Duration::from_secs(5),
-                                send(context, &peer, &message),
+                                send_correlated(
+                                    context,
+                                    &peer,
+                                    &message,
+                                    &engine.correlation(&message, ""),
+                                ),
                             )
                             .await
                             {

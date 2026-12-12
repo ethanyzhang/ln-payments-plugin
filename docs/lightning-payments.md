@@ -159,6 +159,12 @@ A payer that replays a `Request` this seller already holds past admission is
 answered the same way. The request ID is a fresh UUID minted by the payer; it
 doubles as the bearer recovery capability and is never published as evidence.
 
+A Lightning Payments seller also answers `Recover` with `Ready` for a ticket it
+has readied and never used. A payer that spent such a ticket on an exchange that
+did not succeed sends `Recover` with a fresh envelope correlation ID, and reuses
+the ticket only on a `Ready` that echoes it, so a `Ready` sent before the seller
+used the ticket cannot return it.
+
 Prices and counts are the provider's claims. Proof of correct inference,
 refunds and encrypted output are not implemented. The supported endpoints are
 `/v1/chat/completions` and `/v1/completions`, one completion per request

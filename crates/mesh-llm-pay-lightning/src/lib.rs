@@ -113,6 +113,11 @@ struct Dispatches {
     held: Recent<String>,
     /// Exchanges the host ended: a hook still running for one claims nothing.
     ended: Recent<()>,
+    /// Spent tickets whose exchange has ended, by ticket ID: the seller and
+    /// the correlation ID of the `Recover` that asks it about the ticket. Only
+    /// a `Ready` echoing it was sent after the exchange ended, so only that
+    /// one shows the ticket unused.
+    probes: Recent<(String, String)>,
 }
 
 pub const CHANNEL: &str = "pay.ln.v1";
@@ -417,6 +422,7 @@ impl Engine {
             dispatches: std::sync::Mutex::new(Dispatches {
                 held: Recent::new(TICKET_HISTORY_CAP),
                 ended: Recent::new(TICKET_HISTORY_CAP),
+                probes: Recent::new(TICKET_HISTORY_CAP),
             }),
             known: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             quote_locks: Default::default(),
@@ -627,6 +633,11 @@ impl Engine {
                 Ok(match response {
                     ServeRecoverResponse::Billed { bill } => vec![Message::Settlement { id, bill }],
                     ServeRecoverResponse::Abandoned => vec![Message::Abandoned { id }],
+                    // The buyer may hold as spent a ticket this seller has
+                    // readied and not used: say so again.
+                    ServeRecoverResponse::Pending if self.tickets.is_ready(&id, peer)? => {
+                        vec![Message::Ready { id }]
+                    }
                     ServeRecoverResponse::Pending => vec![],
                 })
             }
@@ -651,7 +662,7 @@ impl Engine {
                 self.lifecycle.payer_abandoned(&id);
                 Ok(self.scoped_quote(peer))
             }
-            Message::Ready { id } => self.receive_ready(peer, id),
+            Message::Ready { id } => self.receive_ready(peer, id, quote),
             Message::DepositFailed { id } => {
                 self.owner(peer, &id)?;
                 ensure!(
@@ -1168,7 +1179,7 @@ impl Engine {
         }
         Ok(vec![Message::Paid { id: terms.id }])
     }
-    fn receive_ready(&self, peer: &str, id: String) -> Result<Vec<Message>> {
+    fn receive_ready(&self, peer: &str, id: String, quote: &str) -> Result<Vec<Message>> {
         let terms = self
             .service
             .ledger
@@ -1186,26 +1197,31 @@ impl Engine {
         }
         // A seller says `Ready` only for a ticket it has not used. One this
         // node spent on an exchange that has since ended never reached it
-        // (refused, timed out or lost), so it is ready again; left spent, the
-        // seller would offer only that admission and every request would wait.
-        let unused = {
-            let dispatches = self.dispatches.lock_unpoisoned();
-            let dispatched = self.service.ledger.is_metered_dispatched(&id)?;
-            if dispatched {
-                if dispatches.held.contains(&id) {
-                    return Ok(vec![]);
-                }
-                self.service.ledger.unmark_metered_dispatched(&id)?;
-                self.lifecycle.payer_undispatched(&id);
-                self.release_buyer_admission(peer, &terms.model, &id);
+        // (refused, timed out or lost) if the seller says so afterwards: left
+        // spent, the seller would offer only that admission and every request
+        // would wait. Held to the end, so no claim sees a half-made change.
+        let mut dispatches = self.dispatches.lock_unpoisoned();
+        let unused = self.service.ledger.is_metered_dispatched(&id)?;
+        if unused {
+            // A `Ready` sent before the seller used the ticket can arrive late.
+            let answers_probe = dispatches
+                .probes
+                .get(&id)
+                .is_some_and(|(_, probe)| probe == quote);
+            if !answers_probe || dispatches.held.contains(&id) {
+                return Ok(vec![]);
             }
-            dispatched
-        };
+            self.service.ledger.unmark_metered_dispatched(&id)?;
+            dispatches.probes.remove(&id);
+            self.lifecycle.payer_undispatched(&id);
+            self.release_buyer_admission(peer, &terms.model, &id);
+        }
         if self.ready_seen.lock_unpoisoned().insert(&id) || unused {
             let key = (peer.to_owned(), terms.model);
             let mut ready_ids = self.ready_ids.lock_unpoisoned();
             let queue = ready_ids.entry(key.clone()).or_default();
-            if queue.len() < MAX_READY_PER_MODEL {
+            // Queued twice, one ticket would serve two requests.
+            if queue.len() < MAX_READY_PER_MODEL && !queue.contains(&id) {
                 queue.push_back(id);
                 drop(ready_ids);
                 self.buyer_ready.lock_unpoisoned().insert(key);
@@ -1213,6 +1229,31 @@ impl Engine {
             }
         }
         Ok(vec![])
+    }
+    /// Buyer: the correlation ID to send `message` with: a `Recover` asking
+    /// about a ticket whose exchange ended carries its own, any other message
+    /// `quote`.
+    pub(crate) fn correlation(&self, message: &Message, quote: &str) -> String {
+        if let Message::Recover { id } = message
+            && let Some((_, probe)) = self.dispatches.lock_unpoisoned().probes.get(id)
+        {
+            return probe.clone();
+        }
+        quote.to_owned()
+    }
+    /// Buyer: before a `Recover` for `id`, give it a correlation ID if the
+    /// ticket is spent and no exchange holds it (as after a restart).
+    fn probe(&self, peer: &str, id: &str) -> Result<()> {
+        let mut dispatches = self.dispatches.lock_unpoisoned();
+        if self.service.ledger.is_metered_dispatched(id)?
+            && !dispatches.held.contains(id)
+            && !dispatches.probes.contains(id)
+        {
+            dispatches
+                .probes
+                .touch(id, || (peer.to_owned(), uuid::Uuid::new_v4().to_string()));
+        }
+        Ok(())
     }
     /// Record that `model` is wanted from `peer`; true when it was not before.
     fn ask(&self, peer: &str, model: &str) -> bool {
@@ -1340,6 +1381,7 @@ impl Engine {
             if !self.allow_periodic_recover(&terms.id) {
                 continue;
             }
+            self.probe(&terms.peer, &terms.id)?;
             replies.push((terms.peer, Message::Recover { id: terms.id }));
         }
         Ok(replies)
@@ -1374,10 +1416,22 @@ impl Engine {
                 requote.remove(peer);
                 due
             };
-            if new_model || expired_unpriced || requote {
-                return Ok(self.scoped_quote(peer));
+            let mut messages = if new_model || expired_unpriced || requote {
+                self.scoped_quote(peer)
+            } else {
+                vec![]
+            };
+            if requote {
+                let dispatches = self.dispatches.lock_unpoisoned();
+                for (id, (seller, _)) in &dispatches.probes.map {
+                    if seller == peer
+                        && self.service.ledger.request_state(id)?.as_deref() == Some("approved")
+                    {
+                        messages.push(Message::Recover { id: id.clone() });
+                    }
+                }
             }
-            return Ok(vec![]);
+            return Ok(messages);
         };
         let added = model.filter(|model| self.ask(peer, model));
         self.requote.lock_unpoisoned().remove(peer);
@@ -1392,6 +1446,7 @@ impl Engine {
             // seller never admits stays approved, and asking for its model on
             // every restart would pay a fresh deposit for it each time.
             if terms.peer == peer {
+                self.probe(peer, &terms.id)?;
                 messages.push(Message::Recover { id: terms.id });
             }
         }
@@ -2014,12 +2069,16 @@ impl Engine {
                     self.push_ready_ticket_front(key, id);
                     return Ok(payment_required());
                 }
+                if self.service.ledger.is_metered_dispatched(&id)? {
+                    continue;
+                }
                 // Unrecorded, the ticket stays ready: dropped here, its Ready
                 // would be ignored as seen and every retry would wait for nothing.
                 if let Err(error) = self.service.ledger.mark_metered_dispatched(&id) {
                     self.push_ready_ticket_front(key, id);
                     return Err(error);
                 }
+                dispatches.probes.remove(&id);
                 self.release_buyer_admission(peer, model, &id);
                 if let Some(exchange) = exchange {
                     self.lifecycle
@@ -2101,6 +2160,9 @@ impl Engine {
         {
             for id in freed {
                 if let Some(terms) = self.service.ledger.request_terms(&id)? {
+                    let probe = uuid::Uuid::new_v4().to_string();
+                    let mut dispatches = self.dispatches.lock_unpoisoned();
+                    *dispatches.probes.touch(&id, Default::default) = (terms.peer.clone(), probe);
                     self.requote.lock_unpoisoned().insert(&terms.peer);
                 }
             }
