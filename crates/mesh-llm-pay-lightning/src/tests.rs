@@ -4762,6 +4762,68 @@ async fn a_reconnect_frees_a_spent_ticket_the_seller_never_used() {
     assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
 }
 
+/// The known limit: the seller can answer before it has seen the old request.
+/// That request then uses the ticket, and its bill is taken once a later
+/// request has spent the ticket again.
+#[tokio::test]
+async fn a_request_arriving_after_the_sellers_answer_is_billed_once_the_ticket_is_spent_again() {
+    let f = Fixture::new();
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(claim(&f, EXCHANGE).await, Decision::Abstain);
+    let mut failed = refused_route(0);
+    failed["required_admission_failure"] = json!(false);
+    f.buyer.terminal(&failed).await.unwrap();
+    let ask = Message::Recover { id: id.clone() };
+    let quote = f.buyer.correlation(&ask, "");
+    deliver(&f, vec![ask], &quote).await;
+    assert_eq!(
+        f.seller.gate(&gate("old", "buyer")).unwrap().decision,
+        Decision::Allow
+    );
+    let (_, bill) = f
+        .seller
+        .terminal(&terminal(
+            "old",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let again: Message = serde_json::from_value(serde_json::to_value(&bill).unwrap()).unwrap();
+    assert!(f.buyer.channel("seller", again).await.is_err());
+    assert_eq!(claim(&f, "next").await, Decision::Abstain);
+    f.buyer.channel("seller", bill).await.unwrap();
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_answer_from_before_a_disconnect_frees_nothing() {
+    let f = Fixture::new();
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    let id = f.prepare().await;
+    let ready = || Message::Ready { id: id.clone() };
+    f.buyer.channel("seller", ready()).await.unwrap();
+    assert_eq!(claim(&f, EXCHANGE).await, Decision::Abstain);
+    let mut failed = refused_route(0);
+    failed["required_admission_failure"] = json!(false);
+    f.buyer.terminal(&failed).await.unwrap();
+    let ask = Message::Recover { id: id.clone() };
+    let old = f.buyer.correlation(&ask, "");
+    f.buyer.peer_down("seller");
+    f.buyer.peer_up_for("seller", Some("model")).await.unwrap();
+    assert_ne!(f.buyer.correlation(&ask, ""), old);
+    f.buyer
+        .channel_correlated("seller", ready(), &old)
+        .await
+        .unwrap();
+    assert_eq!(claim(&f, "next").await, Decision::Deny);
+}
+
 #[tokio::test]
 async fn a_repeated_ready_queues_its_ticket_once() {
     let f = Fixture::new();

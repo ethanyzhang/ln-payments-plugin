@@ -1482,6 +1482,21 @@ impl Engine {
         self.incompatible.lock_unpoisoned().remove(peer);
         self.requote.lock_unpoisoned().remove(peer);
         self.free_peers.lock_unpoisoned().remove(peer);
+        // A `Ready` answering a question asked on this connection may arrive
+        // on the next one, from a seller that has restarted and lost the ticket.
+        {
+            let mut dispatches = self.dispatches.lock_unpoisoned();
+            let asked: Vec<String> = dispatches
+                .probes
+                .map
+                .iter()
+                .filter(|(_, (seller, _))| seller == peer)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &asked {
+                dispatches.probes.remove(id);
+            }
+        }
         let cleared: Vec<String> = {
             let mut ready_ids = self.ready_ids.lock_unpoisoned();
             let mut removed = Vec::new();
@@ -2069,12 +2084,13 @@ impl Engine {
                     self.push_ready_ticket_front(key, id);
                     return Ok(payment_required());
                 }
-                if self.service.ledger.is_metered_dispatched(&id)? {
-                    continue;
-                }
                 // Unrecorded, the ticket stays ready: dropped here, its Ready
                 // would be ignored as seen and every retry would wait for nothing.
-                if let Err(error) = self.service.ledger.mark_metered_dispatched(&id) {
+                let recorded = match self.service.ledger.is_metered_dispatched(&id) {
+                    Ok(true) => continue,
+                    read => read.and_then(|_| self.service.ledger.mark_metered_dispatched(&id)),
+                };
+                if let Err(error) = recorded {
                     self.push_ready_ticket_front(key, id);
                     return Err(error);
                 }
