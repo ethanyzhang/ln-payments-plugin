@@ -135,6 +135,12 @@ Meanwhile a bill above the deposit counts as one of the seller's three unpaid
 invoices, for good if no later request comes within the invoice's one hour
 ([#47](https://github.com/Mesh-LLM/ln-payments-plugin/issues/47)).
 
+A `Ready` delayed across a restart of the seller's payment plugin can likewise
+requeue a ticket the seller has deleted. A request claiming it is refused, and
+the next `Recover` returns `Abandoned`, which closes it. Tickets already queued
+at a buyer go stale across such a restart in the same way without any delay
+([#47](https://github.com/Mesh-LLM/ln-payments-plugin/issues/47)).
+
 A hook that fails writes `exchange hook failed: phase=… exchange_id=… reason=…`
 to `error_log`, or to stderr without one.
 

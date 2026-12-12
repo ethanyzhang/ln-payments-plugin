@@ -174,6 +174,12 @@ the seller forgives it. Closing the race needs a protocol change that binds a
 ticket to one attempt
 ([#47](https://github.com/Mesh-LLM/ln-payments-plugin/issues/47)).
 
+A `Ready` delayed across a restart of the seller's payment plugin can likewise
+requeue a ticket the seller has deleted. A request claiming it is refused, and
+the next `Recover` returns `Abandoned`, which closes it. Tickets already queued
+at a buyer go stale across such a restart in the same way without any delay
+([#47](https://github.com/Mesh-LLM/ln-payments-plugin/issues/47)).
+
 Prices and counts are the provider's claims. Proof of correct inference,
 refunds and encrypted output are not implemented. The supported endpoints are
 `/v1/chat/completions` and `/v1/completions`, one completion per request
