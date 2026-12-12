@@ -130,7 +130,9 @@ which the seller sends only for a ticket it readied and never used; an earlier
 the ticket spent. The same question is asked after the buyer restarts.
 The seller can answer before it has seen the old request: that request then
 uses the ticket, the buyer refuses its bill until a later request has spent the
-ticket again, and that exchange's lifecycle events name the wrong exchange
+ticket again, and that exchange's lifecycle events name the wrong exchange.
+Meanwhile a bill above the deposit counts as one of the seller's three unpaid
+invoices, for good if no later request comes within the invoice's one hour
 ([#47](https://github.com/Mesh-LLM/ln-payments-plugin/issues/47)).
 
 A hook that fails writes `exchange hook failed: phase=… exchange_id=… reason=…`
