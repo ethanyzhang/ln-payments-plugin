@@ -1016,10 +1016,10 @@ event carries none of them. Each is omitted when the wallet or the
 the token usage on the seller's bill: `prompt_tokens` and `completion_tokens`,
 zero included, and `cached_tokens` only when nonzero. The counters are the
 bill's inclusive ones, so there is no total. A bill the deposit covers states
-its usage too; a request without usage is abandoned and publishes none, and so
-is the event for a count above 2^53-1, which the digest cannot carry. It is
-queued before `final_accounted`, but delivery is best-effort: a subscriber that
-did not receive it has no count, not a zero.
+its usage too. A request without usage is abandoned and publishes no
+`billed_usage`. A bill with any count above 2^53-1, which the digest cannot
+carry, omits only this event. It follows `final_accounted`, and delivery is
+best-effort: a subscriber that did not receive it has no count, not a zero.
 The payer's `terms_accepted` event also states the accepted terms' price:
 `model`, `input_msat_per_million`, `output_msat_per_million` and, only when the
 seller gives one, `cache_discount_percent`. These are the public terms that

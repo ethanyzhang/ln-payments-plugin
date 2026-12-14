@@ -400,7 +400,7 @@ async fn a_dispatch_before_the_admission_is_published_when_it_is_recorded() {
     let settled = drain(&mut events);
     assert_eq!(
         settled.iter().map(|e| e.phase).collect::<Vec<_>>(),
-        ["output_invoice_issued", "billed_usage", "final_accounted"]
+        ["output_invoice_issued", "final_accounted", "billed_usage"]
     );
     assert!(
         early
@@ -436,8 +436,8 @@ async fn a_settlement_before_the_admission_follows_its_deposit_events() {
             "input_settlement_observed",
             "output_invoice_issued",
             "output_settlement_observed",
-            "billed_usage",
-            "final_accounted"
+            "final_accounted",
+            "billed_usage"
         ]
     );
     assert!(published.iter().all(|e| e.exchange_id == "exchange"));
@@ -465,8 +465,8 @@ async fn a_zero_deposit_admission_dispatched_early_publishes_terms_then_final() 
         [
             "terms_accepted",
             "output_invoice_issued",
-            "billed_usage",
-            "final_accounted"
+            "final_accounted",
+            "billed_usage"
         ]
     );
 }
@@ -556,11 +556,11 @@ async fn each_attempt_of_one_exchange_names_its_peer_and_attempt() {
         seen,
         [
             ("terms_accepted", Some("a"), Some(1)),
-            ("billed_usage", Some("a"), Some(1)),
             ("final_accounted", Some("a"), Some(1)),
+            ("billed_usage", Some("a"), Some(1)),
             ("terms_accepted", Some("b"), Some(2)),
-            ("billed_usage", Some("b"), Some(2)),
             ("final_accounted", Some("b"), Some(2)),
+            ("billed_usage", Some("b"), Some(2)),
         ]
     );
     for event in &published {
@@ -609,8 +609,8 @@ async fn a_repeated_unresolved_final_publishes_once_and_a_later_settlement_follo
             .collect::<Vec<_>>(),
         [
             "output_settlement_observed",
-            "billed_usage",
-            "final_accounted"
+            "final_accounted",
+            "billed_usage"
         ]
     );
 }
@@ -662,8 +662,8 @@ async fn an_early_unresolved_then_settled_final_publishes_its_invoice_once() {
             "output_invoice_issued",
             "output_settlement_unresolved",
             "output_settlement_observed",
-            "billed_usage",
-            "final_accounted"
+            "final_accounted",
+            "billed_usage"
         ]
     );
 }
@@ -686,7 +686,7 @@ async fn billed_usage_states_the_bills_counts() {
     };
     lifecycle.payer_settled("private-recovery", None, None, 1, zero_completion);
     let published = drain(&mut events);
-    let billed = serde_json::to_value(&published[1]).unwrap();
+    let billed = serde_json::to_value(published.last().unwrap()).unwrap();
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../tests/fixtures/billed_usage.json")).unwrap();
     assert_eq!(billed, fixture);
@@ -767,4 +767,21 @@ async fn an_early_settlement_states_its_usage_once() {
         (billed[0].target_peer_id.as_deref(), billed[0].attempt),
         (Some("seller"), Some(2))
     );
+}
+
+/// With room for one more event, the amount is kept and the usage dropped.
+#[tokio::test]
+async fn a_nearly_full_queue_keeps_final_accounted() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_dispatched("private-recovery", "exchange", Dispatch::default());
+    drain(&mut events);
+    for _ in 0..63 {
+        lifecycle.payer_refused("other", Dispatch::default(), Refusal::DebtBlocked);
+    }
+    lifecycle.payer_settled("private-recovery", None, None, 1, usage());
+    let published = drain(&mut events);
+    assert_eq!(published.len(), 64);
+    assert_eq!(published[63].phase, "final_accounted");
 }

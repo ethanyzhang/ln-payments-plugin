@@ -354,7 +354,22 @@ async fn cold_deposit_gate_final_recovery_and_warm_admission() {
 async fn absent_usage_abandons_without_bill_or_strike() {
     let f = Fixture::new();
     let mut events = f.buyer.lifecycle.capture();
-    let id = f.dispatch().await;
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    f.buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("buyer-exchange"),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let mut published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(published[0].phase, "terms_accepted", "observed");
     f.seller.gate(&gate("x", "buyer")).unwrap();
     let (_, message) = f
         .seller
@@ -364,8 +379,9 @@ async fn absent_usage_abandons_without_bill_or_strike() {
         .unwrap();
     assert!(matches!(message, Message::Abandoned { .. }));
     f.buyer.channel("seller", message).await.unwrap();
+    published.extend(std::iter::from_fn(|| events.try_recv().ok()));
     assert!(
-        std::iter::from_fn(|| events.try_recv().ok()).all(|e| e.phase != "billed_usage"),
+        published.iter().all(|e| e.phase != "billed_usage"),
         "no bill, so no billed usage"
     );
     assert_eq!(
@@ -1226,8 +1242,8 @@ async fn both_sides_publish_lifecycle_events_joined_on_their_exchange() {
             "input_settlement_observed",
             "output_invoice_issued",
             "output_settlement_observed",
-            "billed_usage",
-            "final_accounted"
+            "final_accounted",
+            "billed_usage"
         ]
     );
     assert!(
@@ -1235,11 +1251,11 @@ async fn both_sides_publish_lifecycle_events_joined_on_their_exchange() {
             .iter()
             .all(|e| e.exchange_id == "buyer-exchange" && e.role == crate::lifecycle::Role::Payer)
     );
+    assert_eq!(buyer[5].amount_msat, 3000);
     assert_eq!(
-        (buyer[5].prompt_tokens, buyer[5].completion_tokens),
+        (buyer[6].prompt_tokens, buyer[6].completion_tokens),
         (Some(2000), Some(1000))
     );
-    assert_eq!(buyer[6].amount_msat, 3000);
     // The negotiated seller's price rides on terms_accepted, and only there.
     let seller_price = price();
     assert_eq!(buyer[0].model.as_deref(), Some("model"));
@@ -1376,8 +1392,8 @@ async fn payer_events_survive_a_dispatch_before_the_deposit_payment_returns() {
             "input_settlement_observed",
             "output_invoice_issued",
             "output_settlement_observed",
-            "billed_usage",
-            "final_accounted"
+            "final_accounted",
+            "billed_usage"
         ]
     );
     assert!(

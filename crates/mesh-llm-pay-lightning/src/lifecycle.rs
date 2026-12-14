@@ -711,9 +711,9 @@ fn settled_events(exchange: &Exchange, settled: &PayerSettlement) -> [Option<Eve
             .payment
             .as_ref()
             .and_then(|payment| exchange.settled(1, payment)),
-        // Before `final_accounted`, so a consumer closing there has it.
-        exchange.billed_usage(settled.usage),
         exchange.final_amount(settled.bill_msat),
+        // Last, so a queue short of room drops this and not an event above.
+        exchange.billed_usage(settled.usage),
     ]
 }
 
