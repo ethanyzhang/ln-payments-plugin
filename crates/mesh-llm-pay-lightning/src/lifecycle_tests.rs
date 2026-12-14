@@ -18,6 +18,14 @@ fn terms() -> AdmissionTerms {
     }
 }
 
+fn usage() -> MeteredUsage {
+    MeteredUsage {
+        prompt_tokens: 12,
+        completion_tokens: 5,
+        cached_tokens: 0,
+    }
+}
+
 fn invoice(amount_msat: u64) -> Invoice {
     Invoice {
         bolt11: "lnbc-private".into(),
@@ -258,7 +266,7 @@ async fn nothing_is_emitted_before_dispatch_or_without_a_publisher() {
     lifecycle.payer_dispatched("private-recovery", "exchange", Dispatch::default());
     assert_eq!(events.try_recv().unwrap().phase, "terms_accepted");
     lifecycle.payer_abandoned("private-recovery");
-    lifecycle.payer_settled("private-recovery", None, None, 1);
+    lifecycle.payer_settled("private-recovery", None, None, 1, usage());
     assert!(events.try_recv().is_err(), "abandoned closes observation");
 }
 /// The accepted terms' rates ride on `terms_accepted` and on no other phase;
@@ -388,11 +396,11 @@ async fn a_dispatch_before_the_admission_is_published_when_it_is_recorded() {
     lifecycle.payer_admitted(&terms(), 100, deposit());
     lifecycle.payer_dispatched("private-recovery", "another-exchange", Dispatch::default());
     assert!(drain(&mut events).is_empty());
-    lifecycle.payer_settled("private-recovery", Some(&invoice(7)), None, 9);
+    lifecycle.payer_settled("private-recovery", Some(&invoice(7)), None, 9, usage());
     let settled = drain(&mut events);
     assert_eq!(
         settled.iter().map(|e| e.phase).collect::<Vec<_>>(),
-        ["output_invoice_issued", "final_accounted"]
+        ["output_invoice_issued", "billed_usage", "final_accounted"]
     );
     assert!(
         early
@@ -415,6 +423,7 @@ async fn a_settlement_before_the_admission_follows_its_deposit_events() {
         Some(&invoice(7)),
         Some(&final_payment),
         9,
+        usage(),
     );
     assert!(drain(&mut events).is_empty());
     lifecycle.payer_admitted(&terms(), 100, deposit());
@@ -427,12 +436,13 @@ async fn a_settlement_before_the_admission_follows_its_deposit_events() {
             "input_settlement_observed",
             "output_invoice_issued",
             "output_settlement_observed",
+            "billed_usage",
             "final_accounted"
         ]
     );
     assert!(published.iter().all(|e| e.exchange_id == "exchange"));
     // Settled: a replayed settlement, dispatch or admission publishes nothing.
-    lifecycle.payer_settled("private-recovery", Some(&invoice(7)), None, 9);
+    lifecycle.payer_settled("private-recovery", Some(&invoice(7)), None, 9, usage());
     lifecycle.payer_dispatched("private-recovery", "another-exchange", Dispatch::default());
     lifecycle.payer_admitted(&terms(), 100, deposit());
     assert!(drain(&mut events).is_empty());
@@ -445,14 +455,19 @@ async fn a_zero_deposit_admission_dispatched_early_publishes_terms_then_final() 
     let lifecycle = Lifecycle::default();
     let mut events = lifecycle.capture();
     lifecycle.payer_dispatched("private-recovery", "exchange", Dispatch::default());
-    lifecycle.payer_settled("private-recovery", Some(&invoice(7)), None, 9);
+    lifecycle.payer_settled("private-recovery", Some(&invoice(7)), None, 9, usage());
     lifecycle.payer_admitted(&terms(), 100, None);
     assert_eq!(
         drain(&mut events)
             .iter()
             .map(|e| e.phase)
             .collect::<Vec<_>>(),
-        ["terms_accepted", "output_invoice_issued", "final_accounted"]
+        [
+            "terms_accepted",
+            "output_invoice_issued",
+            "billed_usage",
+            "final_accounted"
+        ]
     );
 }
 
@@ -463,12 +478,12 @@ async fn a_settled_exchange_ignores_replayed_callbacks() {
     let mut events = lifecycle.capture();
     lifecycle.payer_admitted(&terms(), 100, deposit());
     lifecycle.payer_dispatched("private-recovery", "exchange", Dispatch::default());
-    lifecycle.payer_settled("private-recovery", None, None, 9);
-    assert_eq!(drain(&mut events).len(), 4);
+    lifecycle.payer_settled("private-recovery", None, None, 9, usage());
+    assert_eq!(drain(&mut events).len(), 5);
     lifecycle.payer_dispatched("private-recovery", "another-exchange", Dispatch::default());
     lifecycle.payer_admitted(&terms(), 100, deposit());
     lifecycle.payer_dispatched("private-recovery", "another-exchange", Dispatch::default());
-    lifecycle.payer_settled("private-recovery", None, None, 9);
+    lifecycle.payer_settled("private-recovery", None, None, 9, usage());
     assert!(drain(&mut events).is_empty());
 }
 
@@ -511,7 +526,7 @@ async fn an_abandoned_admission_stays_closed() {
     lifecycle.payer_abandoned("private-recovery");
     lifecycle.payer_admitted(&terms(), 100, deposit());
     lifecycle.payer_dispatched("private-recovery", "exchange", Dispatch::default());
-    lifecycle.payer_settled("private-recovery", None, None, 1);
+    lifecycle.payer_settled("private-recovery", None, None, 1, usage());
     assert!(drain(&mut events).is_empty());
 }
 
@@ -530,7 +545,7 @@ async fn each_attempt_of_one_exchange_names_its_peer_and_attempt() {
         terms.id = id.into();
         lifecycle.payer_dispatched(id, "exchange", dispatch(peer, attempt));
         lifecycle.payer_admitted(&terms, 100, None);
-        lifecycle.payer_settled(id, None, None, 1);
+        lifecycle.payer_settled(id, None, None, 1, usage());
     }
     let published = drain(&mut events);
     let seen: Vec<_> = published
@@ -541,8 +556,10 @@ async fn each_attempt_of_one_exchange_names_its_peer_and_attempt() {
         seen,
         [
             ("terms_accepted", Some("a"), Some(1)),
+            ("billed_usage", Some("a"), Some(1)),
             ("final_accounted", Some("a"), Some(1)),
             ("terms_accepted", Some("b"), Some(2)),
+            ("billed_usage", Some("b"), Some(2)),
             ("final_accounted", Some("b"), Some(2)),
         ]
     );
@@ -583,13 +600,18 @@ async fn a_repeated_unresolved_final_publishes_once_and_a_later_settlement_follo
         Some(&invoice(7)),
         Some(&payment(PaymentStatus::Succeeded)),
         9,
+        usage(),
     );
     assert_eq!(
         drain(&mut events)
             .iter()
             .map(|e| e.phase)
             .collect::<Vec<_>>(),
-        ["output_settlement_observed", "final_accounted"]
+        [
+            "output_settlement_observed",
+            "billed_usage",
+            "final_accounted"
+        ]
     );
 }
 
@@ -627,6 +649,7 @@ async fn an_early_unresolved_then_settled_final_publishes_its_invoice_once() {
         Some(&invoice(7)),
         Some(&payment(PaymentStatus::Succeeded)),
         9,
+        usage(),
     );
     lifecycle.payer_admitted(&terms(), 100, None);
     assert_eq!(
@@ -639,7 +662,109 @@ async fn an_early_unresolved_then_settled_final_publishes_its_invoice_once() {
             "output_invoice_issued",
             "output_settlement_unresolved",
             "output_settlement_observed",
+            "billed_usage",
             "final_accounted"
         ]
+    );
+}
+
+/// The payer states the bill's counts, zero completion included, as the
+/// fixture consumers test against; no total, and cached only when nonzero.
+#[tokio::test]
+async fn billed_usage_states_the_bills_counts() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    let dispatch = Dispatch {
+        target_peer_id: Some("seller".into()),
+        attempt: Some(1),
+    };
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_dispatched("private-recovery", "exchange", dispatch);
+    let zero_completion = MeteredUsage {
+        completion_tokens: 0,
+        ..usage()
+    };
+    lifecycle.payer_settled("private-recovery", None, None, 1, zero_completion);
+    let published = drain(&mut events);
+    let billed = serde_json::to_value(&published[1]).unwrap();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/fixtures/billed_usage.json")).unwrap();
+    assert_eq!(billed, fixture);
+    let mut blank = fixture.clone();
+    blank["event_ref"] = json!("");
+    assert_eq!(
+        digest(&blank).as_deref(),
+        fixture["event_ref"].as_str(),
+        "the fixture recomputes"
+    );
+
+    let exchange = Exchange::new(Role::Payer, "exchange", &terms()).unwrap();
+    let cached = exchange
+        .billed_usage(MeteredUsage {
+            cached_tokens: 4,
+            ..usage()
+        })
+        .unwrap();
+    assert_eq!(
+        (cached.prompt_tokens, cached.completion_tokens),
+        (Some(12), Some(5))
+    );
+    assert_eq!((cached.cached_tokens, cached.tokens), (Some(4), None));
+}
+
+/// The new members do not reach other phases: this `event_ref` was taken
+/// before they existed.
+#[test]
+fn billed_usage_leaves_other_event_refs_unchanged() {
+    let exchange = Exchange::new(Role::Payer, "exchange", &terms()).unwrap();
+    assert_eq!(
+        exchange.final_amount(9).unwrap().event_ref,
+        "a1560b37f0995b25d4881e5da50470f9d8c7bc7f65d6caf63bb3c91f6325cf50"
+    );
+}
+
+/// A count the digest cannot carry drops only `billed_usage`.
+#[tokio::test]
+async fn a_count_past_the_safe_integer_range_drops_only_billed_usage() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_dispatched("private-recovery", "exchange", Dispatch::default());
+    let huge = MeteredUsage {
+        prompt_tokens: 1 << 53,
+        ..usage()
+    };
+    lifecycle.payer_settled("private-recovery", None, None, 1, huge);
+    assert_eq!(
+        drain(&mut events)
+            .iter()
+            .map(|e| e.phase)
+            .collect::<Vec<_>>(),
+        ["terms_accepted", "final_accounted"]
+    );
+}
+
+/// A settlement held for its admission keeps the dispatch it was spent on and
+/// states its usage once.
+#[tokio::test]
+async fn an_early_settlement_states_its_usage_once() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    let dispatch = Dispatch {
+        target_peer_id: Some("seller".into()),
+        attempt: Some(2),
+    };
+    lifecycle.payer_dispatched("private-recovery", "exchange", dispatch);
+    lifecycle.payer_settled("private-recovery", None, None, 1, usage());
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_settled("private-recovery", None, None, 1, usage());
+    let billed: Vec<_> = drain(&mut events)
+        .into_iter()
+        .filter(|e| e.phase == "billed_usage")
+        .collect();
+    assert_eq!(billed.len(), 1);
+    assert_eq!(
+        (billed[0].target_peer_id.as_deref(), billed[0].attempt),
+        (Some("seller"), Some(2))
     );
 }

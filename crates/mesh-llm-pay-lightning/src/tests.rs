@@ -353,7 +353,8 @@ async fn cold_deposit_gate_final_recovery_and_warm_admission() {
 #[tokio::test]
 async fn absent_usage_abandons_without_bill_or_strike() {
     let f = Fixture::new();
-    let id = f.prepare().await;
+    let mut events = f.buyer.lifecycle.capture();
+    let id = f.dispatch().await;
     f.seller.gate(&gate("x", "buyer")).unwrap();
     let (_, message) = f
         .seller
@@ -362,6 +363,11 @@ async fn absent_usage_abandons_without_bill_or_strike() {
         .unwrap()
         .unwrap();
     assert!(matches!(message, Message::Abandoned { .. }));
+    f.buyer.channel("seller", message).await.unwrap();
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).all(|e| e.phase != "billed_usage"),
+        "no bill, so no billed usage"
+    );
     assert_eq!(
         f.seller
             .service
@@ -1220,6 +1226,7 @@ async fn both_sides_publish_lifecycle_events_joined_on_their_exchange() {
             "input_settlement_observed",
             "output_invoice_issued",
             "output_settlement_observed",
+            "billed_usage",
             "final_accounted"
         ]
     );
@@ -1228,7 +1235,11 @@ async fn both_sides_publish_lifecycle_events_joined_on_their_exchange() {
             .iter()
             .all(|e| e.exchange_id == "buyer-exchange" && e.role == crate::lifecycle::Role::Payer)
     );
-    assert_eq!(buyer[5].amount_msat, 3000);
+    assert_eq!(
+        (buyer[5].prompt_tokens, buyer[5].completion_tokens),
+        (Some(2000), Some(1000))
+    );
+    assert_eq!(buyer[6].amount_msat, 3000);
     // The negotiated seller's price rides on terms_accepted, and only there.
     let seller_price = price();
     assert_eq!(buyer[0].model.as_deref(), Some("model"));
@@ -1365,6 +1376,7 @@ async fn payer_events_survive_a_dispatch_before_the_deposit_payment_returns() {
             "input_settlement_observed",
             "output_invoice_issued",
             "output_settlement_observed",
+            "billed_usage",
             "final_accounted"
         ]
     );
@@ -4960,4 +4972,51 @@ async fn a_gate_still_waiting_when_the_exchange_ends_spends_no_ticket() {
         f.seller.gate(&gate("next", "buyer")).unwrap().decision,
         Decision::Allow
     );
+}
+
+/// A bill the deposit covers has no final invoice and still states its usage.
+#[tokio::test]
+async fn a_deposit_covered_bill_publishes_its_billed_usage() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id })
+        .await
+        .unwrap();
+    f.buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("buyer-exchange"),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    f.seller.gate(&gate("x", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "x",
+            json!({"prompt_tokens":1,"completion_tokens":0}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let Message::Settlement { bill, .. } = &settlement else {
+        panic!("expected a settlement: {settlement:?}");
+    };
+    assert!(bill.invoice.is_none(), "covered by the deposit");
+    f.buyer.channel("seller", settlement).await.unwrap();
+    let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let billed: Vec<_> = published
+        .iter()
+        .filter(|e| e.phase == "billed_usage")
+        .collect();
+    assert_eq!(billed.len(), 1);
+    assert_eq!(
+        (billed[0].prompt_tokens, billed[0].completion_tokens),
+        (Some(1), Some(0))
+    );
+    assert!(published.iter().all(|e| e.phase != "output_invoice_issued"));
 }

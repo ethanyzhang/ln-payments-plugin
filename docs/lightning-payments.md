@@ -986,7 +986,7 @@ payment recovery ID. Older records omit it; there is no SQL schema migration.
 A trusted local plugin declaring `payment.lifecycle.v1` can observe the active
 payer exchange: `terms_accepted`, `input_invoice_issued`,
 `input_settlement_observed`, `output_invoice_issued`,
-`output_settlement_observed`, and `final_accounted`. Subscribe to
+`output_settlement_observed`, `billed_usage`, and `final_accounted`. Subscribe to
 `openai.exchange.v1` as well to obtain the host exchange and join on `exchange_id`.
 Events contain `exchange_id`, stable `event_ref`, `terms_digest`, `role` (`payer`
 or `provider`), `phase`, `source`, nullable `segment` (0 = deposit, 1 = final),
@@ -1012,6 +1012,14 @@ bounded wallet lookup if that record is no longer in memory. When the wallet
 does not answer in time or reports no succeeded payment of that invoice, the
 event carries none of them. Each is omitted when the wallet or the
 `payments.v1` provider did not report it, and is covered by `event_ref`.
+`billed_usage` (`provider_asserted`, `amount_msat` 0, `tokens` null) states
+the token usage on the seller's bill: `prompt_tokens` and `completion_tokens`,
+zero included, and `cached_tokens` only when nonzero. The counters are the
+bill's inclusive ones, so there is no total. A bill the deposit covers states
+its usage too; a request without usage is abandoned and publishes none, and so
+is the event for a count above 2^53-1, which the digest cannot carry. It is
+queued before `final_accounted`, but delivery is best-effort: a subscriber that
+did not receive it has no count, not a zero.
 The payer's `terms_accepted` event also states the accepted terms' price:
 `model`, `input_msat_per_million`, `output_msat_per_million` and, only when the
 seller gives one, `cache_discount_percent`. These are the public terms that
