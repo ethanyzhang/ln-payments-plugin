@@ -868,7 +868,11 @@ impl Lifecycle {
                         .insert(&terms.id, PayerState::Admitted(admission));
                 }
                 Some(PayerState::Admitted(prev)) => {
-                    if prev.deposit_published {
+                    // A replay that finds the deposit paid after all does not
+                    // undo the unresolved outcome already held for it.
+                    if prev.unresolved.is_some() && admission.unresolved.is_none() {
+                        admission = prev;
+                    } else if prev.deposit_published {
                         admission.deposit = None;
                         admission.deposit_published = true;
                         admission.unresolved = None;

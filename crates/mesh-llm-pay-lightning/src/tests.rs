@@ -6233,8 +6233,22 @@ async fn a_refused_candidate_does_not_stop_the_next_one_and_a_send_failure_is_no
         "a send failure is no refusal"
     );
 
-    // A first candidate refuses (the debt block), the retry reaches a working
-    // seller on the same fixture: it quotes and dispatches.
+    // A first candidate refuses; the host's retry (the next attempt) reaches a
+    // working one on the same fixture: it quotes and dispatches.
+    f.network.refuse_invoices.store(true, Ordering::SeqCst);
+    let mut up = Loopback {
+        fixture: &f,
+        fail: false,
+    };
+    let refused =
+        crate::runtime::buyer_dispatch(&f.buyer, "seller", &selected_attempt("model"), &mut up)
+            .await
+            .unwrap();
+    assert_eq!(refused.status, Some(402));
+    assert_eq!(phases(&mut events), ["refused"]);
+    f.network.refuse_invoices.store(false, Ordering::SeqCst);
+    let mut next = selected_attempt("model");
+    next["attempt"] = json!(3);
     f.seller
         .service
         .ledger

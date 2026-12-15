@@ -985,3 +985,22 @@ async fn a_refusal_carries_only_its_reason_and_the_dispatch() {
     lifecycle.payer_refused("exchange", Some("seller"), Some(2), Refusal::DebtBlocked);
     assert_eq!(drain(&mut events)[0].event_ref, published[0].event_ref);
 }
+
+/// A replay of the admission that finds the deposit paid does not replace the
+/// unresolved outcome held before dispatch.
+#[tokio::test]
+async fn a_replayed_admission_keeps_the_held_unresolved_deposit() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_deposit_unresolved(&terms(), 100, invoice(3), Outcome::Uncertain);
+    lifecycle.payer_admitted(&terms(), 100, deposit());
+    lifecycle.payer_dispatched("private-recovery", "exchange", None, None);
+    assert_eq!(
+        phases(&mut events),
+        [
+            "terms_accepted",
+            "input_invoice_issued",
+            "input_settlement_unresolved"
+        ]
+    );
+}

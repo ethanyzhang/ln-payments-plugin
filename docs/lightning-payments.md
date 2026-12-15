@@ -1078,8 +1078,8 @@ holds the exchange, publishes `output_settlement_observed` without a second
 
 When a seller declines to quote the request being dispatched, the payer
 publishes one `refused` event with `reason`: `protocol_version`, `debt_blocked`
-or `admission_refused`. It carries no terms, amounts or invoices, and the
-request gets the same 402 as before, without the wait. A seller that says
+or `admission_refused`. It carries no terms (so no `terms_digest`), invoices or
+payment data, and its `amount_msat` is 0. The request gets the same 402 as before, without the wait. A seller that says
 nothing publishes no `refused` event. A `refused` event repeated for one
 exchange by a host that sends no `attempt` has the same `event_ref` and adds
 nothing.
