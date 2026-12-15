@@ -6060,12 +6060,13 @@ async fn an_admission_error_and_an_unknown_protocol_have_their_own_reasons() {
     let f = Fixture::new();
     let replies = f
         .seller
-        .channel(
+        .channel_correlated(
             "buyer",
             Message::Hello {
                 version: 2,
                 models: vec!["model".into()],
             },
+            "quote",
         )
         .await
         .unwrap();
@@ -6102,9 +6103,20 @@ async fn an_admission_error_and_an_unknown_protocol_have_their_own_reasons() {
         ),
         Refusal::ProtocolVersion,
     );
-    // The quote that follows that Hello issues nothing either.
-    let replies = f.seller.channel("buyer", Message::Quote).await.unwrap();
+    // The quote that follows that Hello issues nothing either; another
+    // request's quote, or one with no Hello before it, is not tied to it.
+    let replies = f
+        .seller
+        .channel_correlated("buyer", Message::Quote, "quote")
+        .await
+        .unwrap();
     assert!(matches!(&replies[..], [Message::Refused { .. }]));
+    let replies = f
+        .seller
+        .channel_correlated("buyer", Message::Quote, "next")
+        .await
+        .unwrap();
+    assert!(matches!(&replies[..], [Message::Admission { .. }]));
 }
 
 /// Only the quote a refusal answers takes it: another request's quote, a
@@ -6245,7 +6257,10 @@ async fn a_refused_candidate_does_not_stop_the_next_one_and_a_send_failure_is_no
             .await
             .unwrap();
     assert_eq!(refused.status, Some(402));
-    assert_eq!(phases(&mut events), ["refused"]);
+    let refusals: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].phase, "refused");
+    assert_eq!(refusals[0].attempt, Some(2));
     f.network.refuse_invoices.store(false, Ordering::SeqCst);
     let mut next = selected_attempt("model");
     next["attempt"] = json!(3);
@@ -6258,10 +6273,12 @@ async fn a_refused_candidate_does_not_stop_the_next_one_and_a_send_failure_is_no
         fixture: &f,
         fail: false,
     };
-    let decision =
-        crate::runtime::buyer_dispatch(&f.buyer, "seller", &selected_attempt("model"), &mut up)
-            .await
-            .unwrap();
+    let decision = crate::runtime::buyer_dispatch(&f.buyer, "seller", &next, &mut up)
+        .await
+        .unwrap();
     assert_eq!(decision.decision, Decision::Abstain);
     assert_eq!(f.network.sends.load(Ordering::SeqCst), 1);
+    let dispatched: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(dispatched[0].phase, "terms_accepted");
+    assert_eq!(dispatched[0].attempt, Some(3));
 }

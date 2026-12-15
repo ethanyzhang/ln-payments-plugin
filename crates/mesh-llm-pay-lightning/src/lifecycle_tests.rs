@@ -935,6 +935,23 @@ async fn unresolved_finals_held_before_the_exchange_are_all_published() {
     }
 }
 
+/// A rejected replay of the bill is no new pay result: `uncertain` does not
+/// replace `abandoned`.
+#[tokio::test]
+async fn an_abandoned_final_is_not_downgraded_by_a_later_uncertain_report() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_dispatched("private-recovery", "exchange", None, None);
+    drain(&mut events);
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Abandoned);
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Uncertain);
+    assert_eq!(
+        phases(&mut events),
+        ["output_invoice_issued", "output_settlement_unresolved"]
+    );
+}
+
 /// A cancelled pay call is its own outcome.
 #[test]
 fn an_abandoned_outcome_is_named_on_the_wire() {

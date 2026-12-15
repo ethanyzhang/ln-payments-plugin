@@ -753,7 +753,11 @@ impl Engine {
         self.known.lock_unpoisoned().insert(peer);
         self.free_peers.lock_unpoisoned().remove(peer);
         match message {
-            Message::Hello { version, models } => self.receive_hello(peer, version, models),
+            Message::Hello { version, models } => self.receive_hello(peer, quote, version, models),
+            Message::Quote if self.incompatible_quote(peer, quote) => Ok(vec![Message::Refused {
+                model: None,
+                reason: Refusal::ProtocolVersion,
+            }]),
             Message::Quote => self.quote(peer, None).await,
             Message::Admission { terms, invoice } => {
                 self.accept_admission(peer, terms, invoice).await
@@ -977,15 +981,26 @@ impl Engine {
         Ok(replies)
     }
     /// Seller: remember the models `peer` named, for `quote`.
-    fn receive_hello(&self, peer: &str, version: u32, models: Vec<String>) -> Result<Vec<Message>> {
+    fn receive_hello(
+        &self,
+        peer: &str,
+        quote: &str,
+        version: u32,
+        models: Vec<String>,
+    ) -> Result<Vec<Message>> {
         if version != 1 {
-            self.incompatible.lock_unpoisoned().insert(peer);
+            // Bound to the quote that follows this Hello, so a Quote of another
+            // request, or one that arrives first, never reads this verdict.
+            if !quote.is_empty() {
+                self.incompatible
+                    .lock_unpoisoned()
+                    .insert(&format!("{peer}\0{quote}"));
+            }
             return Ok(vec![Message::Refused {
                 model: None,
                 reason: Refusal::ProtocolVersion,
             }]);
         }
-        self.incompatible.lock_unpoisoned().remove(peer);
         // Hellos from one buyer can be delivered out of order, so they
         // only add: a late, smaller Hello must not shrink the scope.
         // Unpriced names stay, so pricing a model later applies.
@@ -1890,14 +1905,17 @@ impl Engine {
         }
         Ok(Some(parsed))
     }
+    /// Whether the Hello sent with `quote` named a protocol this seller does
+    /// not speak.
+    fn incompatible_quote(&self, peer: &str, quote: &str) -> bool {
+        !quote.is_empty()
+            && self
+                .incompatible
+                .lock_unpoisoned()
+                .contains(&format!("{peer}\0{quote}"))
+    }
     async fn quote(&self, peer: &str, only: Option<&str>) -> Result<Vec<Message>> {
         let _quote = self.quote_lock(peer).await;
-        if self.incompatible.lock_unpoisoned().contains(peer) {
-            return Ok(vec![Message::Refused {
-                model: None,
-                reason: Refusal::ProtocolVersion,
-            }]);
-        }
         let mut replies = vec![];
         let wanted: Option<BTreeSet<String>> = self
             .wanted

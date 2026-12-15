@@ -1091,6 +1091,14 @@ impl Lifecycle {
             let mut payer = lock_unpoisoned(&self.payer);
             match payer.active.get_mut(id) {
                 Some(PayerState::Open { exchange, .. }) => {
+                    // A later rejected replay of the bill is not a new pay
+                    // result: `uncertain` never replaces the cancelled call's
+                    // `abandoned`.
+                    if exchange.final_unresolved == Some(Outcome::Abandoned)
+                        && outcome == Outcome::Uncertain
+                    {
+                        return;
+                    }
                     let previous = exchange.final_unresolved.replace(outcome);
                     if previous != Some(outcome) {
                         if previous.is_none() {
