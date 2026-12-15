@@ -952,6 +952,19 @@ async fn an_abandoned_final_is_not_downgraded_by_a_later_uncertain_report() {
     );
 }
 
+#[tokio::test]
+async fn an_abandoned_final_held_before_the_exchange_is_not_downgraded_either() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_dispatched("private-recovery", "exchange", None, None);
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Abandoned);
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Uncertain);
+    lifecycle.payer_admitted(&terms(), 100, None);
+    let published = drain(&mut events);
+    let outcomes: Vec<_> = published.iter().filter_map(|e| e.outcome).collect();
+    assert_eq!(outcomes, [Outcome::Abandoned]);
+}
+
 /// A cancelled pay call is its own outcome.
 #[test]
 fn an_abandoned_outcome_is_named_on_the_wire() {

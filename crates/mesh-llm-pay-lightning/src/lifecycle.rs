@@ -1113,7 +1113,11 @@ impl Lifecycle {
                     ..
                 }) => {
                     if let Some((_, outcomes)) = final_unresolved {
-                        if !outcomes.contains(&outcome) {
+                        // As on an open exchange, `uncertain` never follows
+                        // `abandoned`.
+                        let downgrade = outcome == Outcome::Uncertain
+                            && outcomes.last() == Some(&Outcome::Abandoned);
+                        if !downgrade && !outcomes.contains(&outcome) {
                             outcomes.push(outcome);
                         }
                     } else {

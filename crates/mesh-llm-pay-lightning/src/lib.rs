@@ -991,7 +991,10 @@ impl Engine {
         if version != 1 {
             // Bound to the quote that follows this Hello, so a Quote of another
             // request, or one that arrives first, never reads this verdict.
-            if !quote.is_empty() {
+            // A Quote carries its Hello's verdict only by this id, so an id
+            // too long to echo is ignored, and the Quote is served as before
+            // (a Quote that arrives before its Hello is served the same way).
+            if !quote.is_empty() && quote.len() <= MAX_ADMISSION_ID_BYTES {
                 self.incompatible
                     .lock_unpoisoned()
                     .insert(&format!("{peer}\0{quote}"));
@@ -1909,6 +1912,7 @@ impl Engine {
     /// not speak.
     fn incompatible_quote(&self, peer: &str, quote: &str) -> bool {
         !quote.is_empty()
+            && quote.len() <= MAX_ADMISSION_ID_BYTES
             && self
                 .incompatible
                 .lock_unpoisoned()

@@ -6111,6 +6111,25 @@ async fn an_admission_error_and_an_unknown_protocol_have_their_own_reasons() {
         .await
         .unwrap();
     assert!(matches!(&replies[..], [Message::Refused { .. }]));
+    // An id too long to echo ties nothing.
+    let long = "q".repeat(MAX_ADMISSION_ID_BYTES + 1);
+    f.seller
+        .channel_correlated(
+            "buyer",
+            Message::Hello {
+                version: 2,
+                models: vec!["model".into()],
+            },
+            &long,
+        )
+        .await
+        .unwrap();
+    let replies = f
+        .seller
+        .channel_correlated("buyer", Message::Quote, &long)
+        .await
+        .unwrap();
+    assert!(matches!(&replies[..], [Message::Admission { .. }]));
     let replies = f
         .seller
         .channel_correlated("buyer", Message::Quote, "next")
