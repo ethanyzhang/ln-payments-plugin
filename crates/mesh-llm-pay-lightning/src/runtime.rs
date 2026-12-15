@@ -340,11 +340,14 @@ async fn run_with_setup(
                             Message::Ready { id } => Some(id.clone()),
                             _ => None,
                         };
+                        // A seller echoes the quote a buyer names on its replies.
+                        let quote = message.correlation_id.as_str();
                         for reply in engine
-                            .channel(&message.source_peer_id, message_body)
+                            .channel_correlated(&message.source_peer_id, message_body, quote)
                             .await?
                         {
-                            send(&mut context, &message.source_peer_id, &reply).await?;
+                            send_correlated(&mut context, &message.source_peer_id, &reply, quote)
+                                .await?;
                         }
                         if let Some(id) = ready
                             && engine.vouch_once(&message.source_peer_id, &id)?
@@ -469,12 +472,29 @@ async fn run_with_setup(
     PluginRuntime::run(plugin).await
 }
 
+/// The channel a buyer's hook asks its seller on: the plugin context, or a
+/// test's loopback.
+pub(crate) trait QuoteChannel: Send {
+    fn send_quote(
+        &mut self,
+        peer: &str,
+        message: &Message,
+        quote: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+impl QuoteChannel for PluginContext<'_> {
+    async fn send_quote(&mut self, peer: &str, message: &Message, quote: &str) -> Result<()> {
+        send_correlated(self, peer, message, quote).await
+    }
+}
+
 /// Buyer: refresh the selected seller and wait for its authenticated Ready.
-async fn buyer_dispatch(
+pub(crate) async fn buyer_dispatch(
     engine: &Engine,
     peer: &str,
     event: &serde_json::Value,
-    context: &mut PluginContext<'_>,
+    context: &mut impl QuoteChannel,
 ) -> Result<mesh_llm_plugin::openai_exchange::OpenAiExchangeDecision> {
     let model = event["model"].as_str().context("selected model missing")?;
     // A name a seller would drop from a Hello can never be quoted: fail now, not after the wait.
@@ -484,9 +504,12 @@ async fn buyer_dispatch(
     );
     let deadline = std::time::Duration::from_secs(28);
     let until = tokio::time::Instant::now() + deadline;
+    // Names this request's quote: the seller echoes it on its replies, so a
+    // refusal reaches only the request it answers.
+    let quote = uuid::Uuid::new_v4().to_string();
     tokio::time::timeout_at(until, async {
         for message in engine.peer_up_for(peer, Some(model)).await? {
-            if let Err(error) = send(context, peer, &message).await {
+            if let Err(error) = context.send_quote(peer, &message, &quote).await {
                 engine.peer_down(peer);
                 return Err(error);
             }
@@ -497,7 +520,7 @@ async fn buyer_dispatch(
     .context("seller handshake deadline exceeded")??;
     let remaining = until.saturating_duration_since(tokio::time::Instant::now());
     engine
-        .buyer_wait_for_event(peer, model, event, remaining)
+        .buyer_wait_for_quote(peer, model, event, Some(&quote), remaining)
         .await
 }
 
@@ -637,7 +660,8 @@ fn message_lane(body: &Message) -> DispatchLane {
         Message::Hello { .. }
         | Message::Ready { .. }
         | Message::DepositFailed { .. }
-        | Message::Unpriced { .. } => DispatchLane::Inline,
+        | Message::Unpriced { .. }
+        | Message::Refused { .. } => DispatchLane::Inline,
     }
 }
 
@@ -776,10 +800,21 @@ async fn dispatch_channel_work(
 }
 
 async fn send(context: &mut PluginContext<'_>, peer: &str, message: &Message) -> Result<()> {
+    send_correlated(context, peer, message, "").await
+}
+
+/// [`send`], naming the quote in the envelope's correlation ID: a seller echoes
+/// it on its replies, and one that does not know it ignores it.
+async fn send_correlated(
+    context: &mut PluginContext<'_>,
+    peer: &str,
+    message: &Message,
+    quote: &str,
+) -> Result<()> {
     let _timing = crate::diagnostics::Timing::start("channel_send", message.kind());
-    context
-        .send_json_channel(CHANNEL, peer, "payment", message)
-        .await
+    let mut envelope = mesh_llm_plugin::json_channel_message(CHANNEL, peer, "payment", message)?;
+    envelope.correlation_id = quote.to_owned();
+    context.send_channel_message(envelope).await
 }
 fn record_error(error: &anyhow::Error) {
     crate::diagnostics::record_error(error);

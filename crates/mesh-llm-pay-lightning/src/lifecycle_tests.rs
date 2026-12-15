@@ -719,3 +719,269 @@ async fn a_nearly_full_queue_keeps_final_accounted() {
     assert_eq!(published.len(), 64);
     assert_eq!(published[63].phase, "final_accounted");
 }
+
+/// Payloads captured from `main` (74d0611) before `outcome` and `reason`
+/// existed: the new members must not appear on, or move the `event_ref` of,
+/// any event that does not carry them.
+#[test]
+fn events_that_state_no_outcome_or_reason_keep_their_bytes() {
+    let paid = {
+        let mut paid = payment(PaymentStatus::Succeeded);
+        paid.payment_hash = Some(preimage_hash());
+        paid.preimage = Some(PREIMAGE.into());
+        paid
+    };
+    let with_attempt = Exchange::with_target(
+        Role::Payer,
+        "exchange",
+        &terms(),
+        Some("seller".into()),
+        Some(2),
+    )
+    .unwrap();
+    let without_attempt = Exchange::with_target(
+        Role::Payer,
+        "exchange",
+        &terms(),
+        Some("seller".into()),
+        None,
+    )
+    .unwrap();
+    let provider = Exchange::new(Role::Provider, "exchange", &terms()).unwrap();
+    let mut events = vec![];
+    for exchange in [&with_attempt, &without_attempt] {
+        events.push(exchange.accepted(100));
+        events.push(exchange.invoice(0, &invoice(7)));
+        events.push(exchange.settled(1, &paid));
+        events.push(exchange.final_amount(9));
+        events.push(exchange.billed_usage(usage()));
+    }
+    events.push(provider.delivered(5));
+    events.push(provider.received(1, &invoice(7), &SettledReceived::default()));
+    let baseline: [&str; 12] = [
+        r#"{"exchange_id":"exchange","event_ref":"7b6de09eeac90b08f1a646f04ca39457dff7f23dffad8d5a64c15602d02adce0","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"terms_accepted","source":"payer_asserted","settlement":null,"segment":null,"payment_hash":null,"amount_msat":100,"tokens":null,"model":"model","input_msat_per_million":1000,"output_msat_per_million":2000,"target_peer_id":"seller","attempt":2}"#,
+        r#"{"exchange_id":"exchange","event_ref":"057628f865da4b141adafe98a5ad6d0d391e25f46dc57bc9025abe4c4ab17496","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"input_invoice_issued","source":"provider_asserted","settlement":null,"segment":0,"payment_hash":"public-hash","amount_msat":7,"tokens":null,"target_peer_id":"seller","attempt":2}"#,
+        r#"{"exchange_id":"exchange","event_ref":"026b129693bc11c63881094767396d175f3fcbc7e93f8370c50a40c84baeb776","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"output_settlement_observed","source":"wallet_reported","settlement":"terminal","segment":1,"payment_hash":"72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793","amount_msat":1000,"tokens":null,"fee_msat":3,"preimage":"0101010101010101010101010101010101010101010101010101010101010101","target_peer_id":"seller","attempt":2}"#,
+        r#"{"exchange_id":"exchange","event_ref":"e493a3ae0abe93984e3feb95bdb389abe8245ddb271e3a283126a8e7c4b90904","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"final_accounted","source":"payer_asserted","settlement":null,"segment":null,"payment_hash":null,"amount_msat":9,"tokens":null,"target_peer_id":"seller","attempt":2}"#,
+        r#"{"exchange_id":"exchange","event_ref":"c008743bc5c9708b530bd7c8171babb74214c193b1463179d073f896484bb4ed","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"billed_usage","source":"provider_asserted","settlement":null,"segment":null,"payment_hash":null,"amount_msat":0,"tokens":null,"prompt_tokens":12,"completion_tokens":5,"target_peer_id":"seller","attempt":2}"#,
+        r#"{"exchange_id":"exchange","event_ref":"0ce8bb5d2b593e574fd8d718b633756f49e6d2edb15e642d13e600bf686cf1b0","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"terms_accepted","source":"payer_asserted","settlement":null,"segment":null,"payment_hash":null,"amount_msat":100,"tokens":null,"model":"model","input_msat_per_million":1000,"output_msat_per_million":2000,"target_peer_id":"seller"}"#,
+        r#"{"exchange_id":"exchange","event_ref":"21f3b8c9d33d2d7cd8f309edd4a719e9d9e571887ac5eb9b5f60a1c3ca36ffe8","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"input_invoice_issued","source":"provider_asserted","settlement":null,"segment":0,"payment_hash":"public-hash","amount_msat":7,"tokens":null,"target_peer_id":"seller"}"#,
+        r#"{"exchange_id":"exchange","event_ref":"b23c4a70530715770bbc2b803f0bcd9700493e0ade0cbc217d8f0d765e7ce211","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"output_settlement_observed","source":"wallet_reported","settlement":"terminal","segment":1,"payment_hash":"72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793","amount_msat":1000,"tokens":null,"fee_msat":3,"preimage":"0101010101010101010101010101010101010101010101010101010101010101","target_peer_id":"seller"}"#,
+        r#"{"exchange_id":"exchange","event_ref":"d840c5071da67dba21c403108bbac61309dbcf5ec7bc6106bf57ad09ad22316c","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"final_accounted","source":"payer_asserted","settlement":null,"segment":null,"payment_hash":null,"amount_msat":9,"tokens":null,"target_peer_id":"seller"}"#,
+        r#"{"exchange_id":"exchange","event_ref":"9357a3ee594ff47a9559890ae10fa60d89f2cad0403da9189b623730efb6deeb","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"payer","phase":"billed_usage","source":"provider_asserted","settlement":null,"segment":null,"payment_hash":null,"amount_msat":0,"tokens":null,"prompt_tokens":12,"completion_tokens":5,"target_peer_id":"seller"}"#,
+        r#"{"exchange_id":"exchange","event_ref":"243c33344bdd84500dff89f5cc56636204cee0da2e1b343afc2ff1962bb3f9da","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"provider","phase":"delivered","source":"provider_asserted","settlement":null,"segment":null,"payment_hash":null,"amount_msat":0,"tokens":5}"#,
+        r#"{"exchange_id":"exchange","event_ref":"53eeedf6da20e09f8f9086e7e859c45ae94ee4044c2e503ddf36b82a8897b2b3","terms_digest":"472f08990db5fd981e4e75f4f218b0c4c9d0a0786ec20c226dd7faf161d67ed6","role":"provider","phase":"output_settlement_observed","source":"wallet_reported","settlement":"terminal","segment":1,"payment_hash":"public-hash","amount_msat":7,"tokens":null}"#,
+    ];
+    for (event, baseline) in events.iter().zip(baseline) {
+        assert_eq!(
+            serde_json::to_string(event.as_ref().unwrap()).unwrap(),
+            baseline
+        );
+    }
+}
+
+fn drain(events: &mut mpsc::Receiver<Event>) -> Vec<Event> {
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+/// A deposit invoice and its succeeded payment.
+fn deposit() -> Option<(Invoice, Option<Transaction>)> {
+    Some((invoice(3), Some(payment(PaymentStatus::Succeeded))))
+}
+
+fn phases(events: &mut mpsc::Receiver<Event>) -> Vec<&'static str> {
+    drain(events).iter().map(|event| event.phase).collect()
+}
+
+/// A deposit whose pay call ended unresolved is reported once its exchange
+/// exists, after its invoice, with its outcome; before that, and for a deposit
+/// no exchange ever spends, nothing is published.
+#[tokio::test]
+async fn an_unresolved_deposit_is_reported_with_its_exchange_or_not_at_all() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_deposit_unresolved(&terms(), 100, invoice(3), Outcome::Uncertain);
+    assert!(drain(&mut events).is_empty(), "no exchange yet");
+    lifecycle.payer_dispatched("private-recovery", "exchange", Some("seller"), Some(1));
+    let published = drain(&mut events);
+    assert_eq!(
+        published.iter().map(|e| e.phase).collect::<Vec<_>>(),
+        [
+            "terms_accepted",
+            "input_invoice_issued",
+            "input_settlement_unresolved"
+        ]
+    );
+    let unresolved = &published[2];
+    assert_eq!(unresolved.outcome, Some(Outcome::Uncertain));
+    assert_eq!(unresolved.segment, Some(0));
+    assert_eq!(unresolved.payment_hash.as_deref(), Some("public-hash"));
+    assert_eq!((unresolved.amount_msat, unresolved.tokens), (3, None));
+    assert_eq!(unresolved.source, "payer_asserted");
+    assert_eq!(unresolved.attempt, Some(1));
+
+    // A deposit nothing ever spent emits nothing, whatever its outcome.
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    let mut other = terms();
+    other.id = "never-spent".into();
+    lifecycle.payer_deposit_unresolved(&other, 100, invoice(3), Outcome::Failed);
+    lifecycle.payer_abandoned("never-spent");
+    assert!(drain(&mut events).is_empty());
+}
+
+/// A reclaimed ticket's next exchange does not publish the first deposit's
+/// unresolved outcome again.
+#[tokio::test]
+async fn a_reclaimed_ticket_does_not_repeat_an_unresolved_deposit() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_deposit_unresolved(&terms(), 100, invoice(3), Outcome::Failed);
+    lifecycle.payer_dispatched("private-recovery", "first", None, None);
+    assert_eq!(drain(&mut events).len(), 3);
+    lifecycle.payer_reclaimed("private-recovery");
+    lifecycle.payer_admitted(&terms(), 100, deposit());
+    lifecycle.payer_dispatched("private-recovery", "second", None, None);
+    assert_eq!(phases(&mut events), ["terms_accepted"]);
+}
+
+/// A final that ended unresolved is reported once with its invoice; the
+/// exchange stays open, a changed outcome is reported, a repeat is not, and a
+/// later settlement adds its observation without a second invoice.
+#[tokio::test]
+async fn an_unresolved_final_keeps_the_exchange_open_and_a_later_settlement_follows() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_admitted(&terms(), 100, None);
+    lifecycle.payer_dispatched("private-recovery", "exchange", None, None);
+    drain(&mut events);
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Uncertain);
+    assert_eq!(
+        phases(&mut events),
+        ["output_invoice_issued", "output_settlement_unresolved"]
+    );
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Uncertain);
+    assert!(drain(&mut events).is_empty(), "a repeat adds nothing");
+    lifecycle.payer_final_unresolved("private-recovery", &invoice(7), Outcome::Failed);
+    let changed = drain(&mut events);
+    assert_eq!(
+        changed.iter().map(|e| e.phase).collect::<Vec<_>>(),
+        ["output_settlement_unresolved"]
+    );
+    assert_eq!(changed[0].outcome, Some(Outcome::Failed));
+    let final_payment = payment(PaymentStatus::Succeeded);
+    lifecycle.payer_settled(
+        "private-recovery",
+        Some(&invoice(7)),
+        Some(&final_payment),
+        9,
+        usage(),
+    );
+    assert_eq!(
+        phases(&mut events),
+        [
+            "output_settlement_observed",
+            "final_accounted",
+            "billed_usage"
+        ]
+    );
+}
+
+/// Outcomes reported before the exchange exists are all published with it, in
+/// order and without repeats, whether or not a settlement was also held.
+#[tokio::test]
+async fn unresolved_finals_held_before_the_exchange_are_all_published() {
+    for settled in [false, true] {
+        let lifecycle = Lifecycle::default();
+        let mut events = lifecycle.capture();
+        lifecycle.payer_dispatched("private-recovery", "exchange", None, None);
+        for outcome in [Outcome::Uncertain, Outcome::Uncertain, Outcome::Failed] {
+            lifecycle.payer_final_unresolved("private-recovery", &invoice(7), outcome);
+        }
+        if settled {
+            let final_payment = payment(PaymentStatus::Succeeded);
+            lifecycle.payer_settled(
+                "private-recovery",
+                Some(&invoice(7)),
+                Some(&final_payment),
+                9,
+                usage(),
+            );
+        }
+        assert!(drain(&mut events).is_empty());
+        lifecycle.payer_admitted(&terms(), 100, None);
+        let published = drain(&mut events);
+        let mut expected = vec![
+            "terms_accepted",
+            "output_invoice_issued",
+            "output_settlement_unresolved",
+            "output_settlement_unresolved",
+        ];
+        if settled {
+            expected.extend([
+                "output_settlement_observed",
+                "final_accounted",
+                "billed_usage",
+            ]);
+        }
+        assert_eq!(
+            published.iter().map(|e| e.phase).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            [published[2].outcome, published[3].outcome],
+            [Some(Outcome::Uncertain), Some(Outcome::Failed)]
+        );
+    }
+}
+
+/// A cancelled pay call is its own outcome.
+#[test]
+fn an_abandoned_outcome_is_named_on_the_wire() {
+    let exchange = Exchange::new(Role::Payer, "exchange", &terms()).unwrap();
+    let event = exchange
+        .unresolved(1, &invoice(7), Outcome::Abandoned)
+        .unwrap();
+    let body = serde_json::to_value(&event).unwrap();
+    assert_eq!(body["outcome"], "abandoned");
+    assert_eq!(body["phase"], "output_settlement_unresolved");
+    let mut blank = body.clone();
+    blank["event_ref"] = json!("");
+    assert_eq!(digest(&blank).unwrap(), event.event_ref);
+}
+
+/// A refusal carries the reason and the dispatch, and no terms, amounts,
+/// invoices or payment data.
+#[tokio::test]
+async fn a_refusal_carries_only_its_reason_and_the_dispatch() {
+    let lifecycle = Lifecycle::default();
+    let mut events = lifecycle.capture();
+    lifecycle.payer_refused("exchange", Some("seller"), Some(2), Refusal::DebtBlocked);
+    let published = drain(&mut events);
+    assert_eq!(published.len(), 1);
+    let body = serde_json::to_value(&published[0]).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "exchange_id": "exchange",
+            "event_ref": published[0].event_ref,
+            "role": "payer",
+            "phase": "refused",
+            "source": "payer_asserted",
+            "settlement": null,
+            "segment": null,
+            "payment_hash": null,
+            "amount_msat": 0,
+            "tokens": null,
+            "target_peer_id": "seller",
+            "attempt": 2,
+            "reason": "debt_blocked"
+        })
+    );
+    let mut blank = body.clone();
+    blank["event_ref"] = json!("");
+    assert_eq!(digest(&blank).unwrap(), published[0].event_ref);
+    // The same refusal repeated for one exchange and attempt has one `event_ref`.
+    lifecycle.payer_refused("exchange", Some("seller"), Some(2), Refusal::DebtBlocked);
+    assert_eq!(drain(&mut events)[0].event_ref, published[0].event_ref);
+}

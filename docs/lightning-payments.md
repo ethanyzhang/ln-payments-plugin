@@ -1060,6 +1060,38 @@ of purchase accepts it from whoever holds it. A subscriber should not disclose
 it beyond the exchange's counterparty, which already has it. Payment hashes
 are linkable metadata, and fee amounts can hint at which wallet a node uses.
 
+### Unresolved payments and refusals (`pay-lightning`)
+
+A pay call that does not succeed publishes `input_settlement_unresolved` or
+`output_settlement_unresolved` (`payer_asserted`) with `segment`,
+`payment_hash`, the invoice's `amount_msat` and `outcome`: `uncertain` (submitted,
+no final answer), `failed` (the payment was closed unpaid) or `abandoned` (the
+pay call was cancelled while its payment was submitted, so its result is
+unknown). Only the final invoice the seller billed and the ledger pinned, and a
+deposit for the ticket's own admission, are reported; a payment that leaves no
+reportable payment record publishes nothing, and so does a deposit that no
+exchange was spent on. The exchange stays open. A final that later settles,
+because the seller's settlement for it arrives again while this process still
+holds the exchange, publishes `output_settlement_observed` without a second
+`output_invoice_issued`. An unresolved deposit that settles later publishes no
+`input_settlement_observed`.
+
+When a seller declines to quote the request being dispatched, the payer
+publishes one `refused` event with `reason`: `protocol_version`, `debt_blocked`
+or `admission_refused`. It carries no terms, amounts or invoices, and the
+request gets the same 402 as before, without the wait. A seller that says
+nothing publishes no `refused` event. A `refused` event repeated for one
+exchange by a host that sends no `attempt` has the same `event_ref` and adds
+nothing.
+
+The seller says so with a new `pay.ln.v1` message, `refused`, with `reason` and
+`model` (null when the reason applies to every model). A buyer from an earlier
+release cannot parse it, logs an error and behaves as before. The buyer names
+each quote in the channel envelope's `correlation_id`, the seller echoes it, and
+only the request that sent that quote takes the refusal. The existing messages
+do not change. Events that carry neither `outcome` nor `reason` are unchanged
+byte for byte, and consumers must skip phases they do not know.
+
 ## Provider-side evidence hooks
 
 The serving host emits the same `payment.lifecycle.v1` events, with `role:

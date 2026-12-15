@@ -275,6 +275,27 @@ impl Ledger {
         Ok(())
     }
 
+    /// The final invoice of the settlement pinned for buyer request `id`.
+    pub fn pinned_final_invoice(
+        &self,
+        id: &str,
+    ) -> Result<Option<mesh_llm_wallet::invoice::Invoice>> {
+        let saved: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT value FROM settings WHERE key=?",
+                [format!("metered-settlement/{id}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(saved) = saved else {
+            return Ok(None);
+        };
+        let request: mesh_llm_payments_types::contract::SettleFinalRequest =
+            serde_json::from_str(&saved)?;
+        Ok(request.invoice)
+    }
+
     pub fn set_pricing(&self, model: &str, pricing: Option<&Pricing>) -> Result<()> {
         ensure!(
             !model.is_empty() && model.len() <= 1024,
@@ -783,6 +804,24 @@ impl Ledger {
             .query_row("SELECT state FROM charges WHERE hash=?", [hash], |r| {
                 r.get(0)
             })
+            .optional()?)
+    }
+
+    /// The state of `request_id`'s own charge for `hash`; a seller can reuse
+    /// another request's hash.
+    pub fn request_charge_state(
+        &self,
+        request_id: &str,
+        segment: u32,
+        hash: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT state FROM charges WHERE hash=?1 AND request_id=?2 AND segment=?3",
+                params![hash, request_id, segment],
+                |r| r.get(0),
+            )
             .optional()?)
     }
 

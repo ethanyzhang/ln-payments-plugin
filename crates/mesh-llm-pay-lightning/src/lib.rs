@@ -23,6 +23,7 @@ pub fn manifest_json(name: &str) -> anyhow::Result<String> {
 mod config;
 use anyhow::{Context, Result, bail, ensure};
 pub use config::Config;
+use lifecycle::{Outcome, Refusal};
 use mesh_llm_payments::{ledger::AuditGate, service::PaymentService};
 use mesh_llm_payments_types::{
     contract::*, intent::PaymentIntent, metered_wire::AdmissionTerms, pricing::Pricing,
@@ -179,6 +180,13 @@ pub enum Message {
     Unpriced {
         model: String,
     },
+    /// Seller to buyer: no admission was quoted, and why. `model` is absent
+    /// when the reason applies to every model. A buyer from an earlier release
+    /// cannot parse it, logs an error and behaves as before.
+    Refused {
+        model: Option<String>,
+        reason: Refusal,
+    },
 }
 
 impl Message {
@@ -194,6 +202,7 @@ impl Message {
             Self::Abandoned { .. } => "abandoned",
             Self::DepositFailed { .. } => "deposit_failed",
             Self::Unpriced { .. } => "unpriced",
+            Self::Refused { .. } => "refused",
         }
     }
 }
@@ -290,6 +299,45 @@ impl Drop for InflightExchangeGuard<'_> {
             .finish_inflight_exchange(&self.peer, &self.exchange);
         self.engine.changed.notify_waiters();
     }
+}
+
+/// Reports a pay call that was cancelled mid-flight (a timed-out tick, a
+/// dropped task): runs its closure on drop unless the call returned first.
+struct CancelReport<'a>(Option<Box<dyn FnOnce() + Send + 'a>>);
+
+impl<'a> CancelReport<'a> {
+    fn new(report: impl FnOnce() + Send + 'a) -> Self {
+        Self(Some(Box::new(report)))
+    }
+
+    /// The call returned, so the caller reports what it returned.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelReport<'_> {
+    fn drop(&mut self) {
+        if let Some(report) = self.0.take() {
+            report();
+        }
+    }
+}
+
+/// How a pay call that did not succeed left its charge, from the ledger's
+/// state: nothing to report when it was never submitted. A call cancelled
+/// before any answer is `abandoned`, one that returned an error `uncertain`.
+fn unresolved_outcome(state: Option<&str>, cancelled: bool) -> Option<Outcome> {
+    match state {
+        Some("failed") => Some(Outcome::Failed),
+        Some("pending") if cancelled => Some(Outcome::Abandoned),
+        Some("pending") => Some(Outcome::Uncertain),
+        _ => None,
+    }
+}
+
+fn refusal_key(peer: &str, quote: &str, model: &str) -> String {
+    format!("{peer}\0{quote}\0{model}")
 }
 
 struct PaidInflightGuard<'a> {
@@ -454,6 +502,11 @@ pub struct Engine {
     ready_seen: std::sync::Mutex<Recent<()>>,
     /// Sellers whose last deposit failed; the next selected request quotes again.
     requote: std::sync::Mutex<BTreeSet<String>>,
+    /// Buyer: each seller's reason for not quoting a request, by the quote it
+    /// answered, so only that request takes it.
+    quote_refused: std::sync::Mutex<Recent<Refusal>>,
+    /// Seller: peers whose `Hello` named a protocol version this node cannot quote.
+    incompatible: std::sync::Mutex<Recent<()>>,
     /// Seller: the models each buyer named in its Hello. A buyer that named
     /// none gets a ticket for every priced model, as older buyers expect.
     wanted: std::sync::Mutex<Recent<Recent<()>>>,
@@ -527,6 +580,8 @@ impl Engine {
             vouched: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             ready_seen: std::sync::Mutex::new(Recent::new(TICKET_HISTORY_CAP)),
             requote: Default::default(),
+            quote_refused: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
+            incompatible: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             wanted: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             asked: std::sync::Mutex::new(Recent::new(WANTED_PEERS)),
             settlement_inflight: Default::default(),
@@ -684,6 +739,17 @@ impl Engine {
     }
 
     pub async fn channel(&self, peer: &str, message: Message) -> Result<Vec<Message>> {
+        self.channel_correlated(peer, message, "").await
+    }
+
+    /// [`Self::channel`] for a message whose envelope carries `quote`, the
+    /// correlation ID of the quote it answers.
+    pub async fn channel_correlated(
+        &self,
+        peer: &str,
+        message: Message,
+        quote: &str,
+    ) -> Result<Vec<Message>> {
         self.known.lock_unpoisoned().insert(peer);
         self.free_peers.lock_unpoisoned().remove(peer);
         match message {
@@ -751,9 +817,44 @@ impl Engine {
                 Ok(vec![])
             }
             Message::Unpriced { model } => self.receive_unpriced(peer, model),
+            Message::Refused { model, reason } => {
+                Ok(self.receive_refused(peer, model, reason, quote))
+            }
         }
     }
     /// Buyer: remember that `peer` explicitly serves `model` without pricing.
+    /// Buyer: remember why `peer` just refused to quote, for the request that
+    /// is waiting on it, and ask again on the next one.
+    fn receive_refused(
+        &self,
+        peer: &str,
+        model: Option<String>,
+        reason: Refusal,
+        quote: &str,
+    ) -> Vec<Message> {
+        let model = model.unwrap_or_default();
+        let seller = self.buy_peers.contains(peer) || self.connected.is_connected(peer);
+        if seller && model.len() <= MODEL_NAME_BYTES && quote.len() <= MAX_ADMISSION_ID_BYTES {
+            self.requote.lock_unpoisoned().insert(peer.into());
+            // Only the quote it answers takes the reason.
+            if !quote.is_empty() {
+                self.quote_refused
+                    .lock_unpoisoned()
+                    .set(&refusal_key(peer, quote, &model), reason);
+                self.changed.notify_waiters();
+            }
+        }
+        vec![]
+    }
+
+    /// Why `peer` refused the quote `quote` for `model`, if it did.
+    fn refused_quote(&self, peer: &str, quote: &str, model: &str) -> Option<Refusal> {
+        let refused = self.quote_refused.lock_unpoisoned();
+        [model, ""]
+            .iter()
+            .find_map(|model| refused.get(&refusal_key(peer, quote, model)).copied())
+    }
+
     fn receive_unpriced(&self, peer: &str, model: String) -> Result<Vec<Message>> {
         if model.len() <= MODEL_NAME_BYTES {
             let now = std::time::Instant::now();
@@ -877,7 +978,14 @@ impl Engine {
     }
     /// Seller: remember the models `peer` named, for `quote`.
     fn receive_hello(&self, peer: &str, version: u32, models: Vec<String>) -> Result<Vec<Message>> {
-        ensure!(version == 1, "unsupported channel version");
+        if version != 1 {
+            self.incompatible.lock_unpoisoned().insert(peer);
+            return Ok(vec![Message::Refused {
+                model: None,
+                reason: Refusal::ProtocolVersion,
+            }]);
+        }
+        self.incompatible.lock_unpoisoned().remove(peer);
         // Hellos from one buyer can be delivered out of order, so they
         // only add: a late, smaller Hello must not shrink the scope.
         // Unpriced names stay, so pricing a model later applies.
@@ -932,6 +1040,48 @@ impl Engine {
         let _ = self.service.finish_metered(id).await;
     }
 
+    /// Publish how the final's pay call for `id` ended unresolved. Only the
+    /// invoice the ledger validated and pinned for this request counts: a
+    /// rejected one is the seller's claim, not a payment. A failing read
+    /// reports nothing and never replaces the pay call's own error.
+    fn report_final_unresolved(&self, id: &str, invoice: Option<&Invoice>, cancelled: bool) {
+        let Some(invoice) = invoice else {
+            return;
+        };
+        let ledger = &self.service.ledger;
+        if ledger.pinned_final_invoice(id).ok().flatten().as_ref() != Some(invoice) {
+            return;
+        }
+        let state = ledger
+            .request_charge_state(id, 1, &invoice.payment_hash)
+            .ok()
+            .flatten();
+        if let Some(outcome) = unresolved_outcome(state.as_deref(), cancelled) {
+            self.lifecycle.payer_final_unresolved(id, invoice, outcome);
+        }
+    }
+
+    /// Publish how the deposit's pay call ended unresolved, under the
+    /// admission's own charge for this invoice. A failing read reports nothing.
+    fn report_deposit_unresolved(
+        &self,
+        terms: &AdmissionTerms,
+        cap: u64,
+        invoice: &Invoice,
+        cancelled: bool,
+    ) {
+        let state = self
+            .service
+            .ledger
+            .request_charge_state(&terms.id, 0, &invoice.payment_hash)
+            .ok()
+            .flatten();
+        if let Some(outcome) = unresolved_outcome(state.as_deref(), cancelled) {
+            self.lifecycle
+                .payer_deposit_unresolved(terms, cap, invoice.clone(), outcome);
+        }
+    }
+
     async fn settle_buyer_bill(&self, id: String, bill: FinalBill) -> Result<Option<Message>> {
         if !self
             .settlement_inflight
@@ -945,6 +1095,9 @@ impl Engine {
             id: id.clone(),
         };
         let final_invoice = bill.invoice.clone();
+        let cancel = CancelReport::new(|| {
+            self.report_final_unresolved(&id, final_invoice.as_ref(), true);
+        });
         let settled = self
             .service
             .settle_final(SettleFinalRequest {
@@ -954,7 +1107,15 @@ impl Engine {
                 deposit_applied_msat: bill.deposit_msat.min(bill.bill_msat),
                 invoice: bill.invoice,
             })
-            .await?;
+            .await;
+        cancel.disarm();
+        let settled = match settled {
+            Ok(settled) => settled,
+            Err(error) => {
+                self.report_final_unresolved(&id, final_invoice.as_ref(), false);
+                return Err(error);
+            }
+        };
         self.lifecycle.payer_settled(
             &id,
             final_invoice.as_ref(),
@@ -1223,19 +1384,24 @@ impl Engine {
         };
         {
             let hash = invoice.payment_hash.clone();
-            match self
+            let cancel = CancelReport::new(|| {
+                self.report_deposit_unresolved(&terms, cap, &invoice, true);
+            });
+            let paid = self
                 .service
                 .pay_deposit(PayDepositRequest {
                     request_id: terms.id.clone(),
                     invoice: invoice.clone(),
                 })
-                .await
-            {
+                .await;
+            cancel.disarm();
+            match paid {
                 Ok(payment) => {
                     self.lifecycle
                         .payer_admitted(&terms, cap, Some((invoice, Some(payment))))
                 }
                 Err(error) => {
+                    self.report_deposit_unresolved(&terms, cap, &invoice, false);
                     // Only a charge the ledger closed as failed is retried with a
                     // fresh invoice; an unresolved one may still settle and must
                     // never be paid twice.
@@ -1726,6 +1892,12 @@ impl Engine {
     }
     async fn quote(&self, peer: &str, only: Option<&str>) -> Result<Vec<Message>> {
         let _quote = self.quote_lock(peer).await;
+        if self.incompatible.lock_unpoisoned().contains(peer) {
+            return Ok(vec![Message::Refused {
+                model: None,
+                reason: Refusal::ProtocolVersion,
+            }]);
+        }
         let mut replies = vec![];
         let wanted: Option<BTreeSet<String>> = self
             .wanted
@@ -1733,10 +1905,26 @@ impl Engine {
             .get(peer)
             .map(|models| models.map.keys().cloned().collect());
         let pricing = self.service.ledger.pricing()?;
+        let in_scope = |model: &String| match only {
+            Some(only) => only == model,
+            None => wanted.as_ref().is_none_or(|w| w.contains(model)),
+        };
+        // A buyer at the strike limit gets the reason and no ticket, not even
+        // an outstanding one: the gate would refuse it, so paying it is a
+        // loss. The check waits out settlement grace, so it is skipped when
+        // only free models were asked.
+        let blocked = pricing.keys().any(&in_scope)
+            && self.service.settled_strikes(peer).await?
+                >= mesh_llm_payments::ledger::metered::STRIKE_LIMIT;
         for (model, pricing) in &pricing {
-            if only.is_some_and(|only| only != model)
-                || (only.is_none() && wanted.as_ref().is_some_and(|w| !w.contains(model)))
-            {
+            if !in_scope(model) {
+                continue;
+            }
+            if blocked {
+                replies.push(Message::Refused {
+                    model: Some(model.clone()),
+                    reason: Refusal::DebtBlocked,
+                });
                 continue;
             }
             if let Some(replayed) = self
@@ -1753,7 +1941,7 @@ impl Engine {
             }
 
             let id = uuid::Uuid::new_v4().to_string();
-            let admission = self
+            let admission = match self
                 .service
                 .serve_admit(ServeAdmitRequest {
                     billing_revision: BillingRevision::V3,
@@ -1762,7 +1950,18 @@ impl Engine {
                     model: model.clone(),
                     pricing: pricing.clone(),
                 })
-                .await?;
+                .await
+            {
+                Ok(admission) => admission,
+                Err(error) => {
+                    crate::diagnostics::record_error(&error);
+                    replies.push(Message::Refused {
+                        model: Some(model.clone()),
+                        reason: Refusal::AdmissionRefused,
+                    });
+                    continue;
+                }
+            };
             let (deposit_msat, min_payment_msat, invoice) = match admission {
                 ServeAdmitResponse::Deposit {
                     invoice,
@@ -1776,7 +1975,13 @@ impl Engine {
                 ServeAdmitResponse::Admitted {
                     min_payment_msat, ..
                 } => (0, min_payment_msat, None),
-                ServeAdmitResponse::Blocked { .. } => break,
+                ServeAdmitResponse::Blocked { .. } => {
+                    replies.push(Message::Refused {
+                        model: Some(model.clone()),
+                        reason: Refusal::DebtBlocked,
+                    });
+                    continue;
+                }
                 _ => continue,
             };
             self.tickets.insert(&id, peer, model)?;
@@ -2004,6 +2209,14 @@ impl Engine {
             ..Default::default()
         }
     }
+    #[cfg(test)]
+    fn ready_ticket_count(&self, peer: &str, model: &str) -> usize {
+        self.ready_ids
+            .lock_unpoisoned()
+            .get(&(peer.to_owned(), model.to_owned()))
+            .map_or(0, VecDeque::len)
+    }
+
     fn pop_ready_ticket(&self, key: &(String, String)) -> Option<String> {
         loop {
             let id = {
@@ -2077,7 +2290,7 @@ impl Engine {
         attempt: Option<u64>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
-        self.buyer_wait_inner(peer, model, exchange, attempt, None, deadline)
+        self.buyer_wait_inner(peer, model, exchange, attempt, None, None, deadline)
             .await
     }
     /// [`Self::buyer_wait`] driven directly by a `backend_selected` host event,
@@ -2090,6 +2303,20 @@ impl Engine {
         event: &Value,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
+        self.buyer_wait_for_quote(peer, model, event, None, deadline)
+            .await
+    }
+
+    /// [`Self::buyer_wait_for_event`] for a request that asked the seller for
+    /// a quote named `quote`: a refusal of that quote ends the wait.
+    pub async fn buyer_wait_for_quote(
+        &self,
+        peer: &str,
+        model: &str,
+        event: &Value,
+        quote: Option<&str>,
+        deadline: std::time::Duration,
+    ) -> Result<OpenAiExchangeDecision> {
         let exchange = event["exchange_id"].as_str();
         let attempt = event["attempt"].as_u64();
         let audit = (event["receipt_audit"].as_str() == Some("pending")).then(|| {
@@ -2098,9 +2325,12 @@ impl Engine {
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
         });
-        self.buyer_wait_inner(peer, model, exchange, attempt, audit, deadline)
+        self.buyer_wait_inner(peer, model, exchange, attempt, audit, quote, deadline)
             .await
     }
+    // One wait loop shared by the hook, the tests and the quote-aware wait;
+    // each argument is a distinct input of the request being waited for.
+    #[allow(clippy::too_many_arguments)]
     async fn buyer_wait_inner(
         &self,
         peer: &str,
@@ -2108,6 +2338,7 @@ impl Engine {
         exchange: Option<&str>,
         attempt: Option<u64>,
         audit_attempt_id: Option<Option<String>>,
+        quote: Option<&str>,
         deadline: std::time::Duration,
     ) -> Result<OpenAiExchangeDecision> {
         ensure!(self.buyer_enabled(peer).await, "seller not authorized");
@@ -2129,6 +2360,15 @@ impl Engine {
             }
             if let Some(refusal) = self.rate_refusal(peer, model)? {
                 return Ok(refusal);
+            }
+            // A seller's refusal of this request's own quote ends it before any
+            // ticket is claimed or dispatch marker written.
+            if let Some(reason) = quote.and_then(|quote| self.refused_quote(peer, quote, model)) {
+                if let Some(exchange) = exchange {
+                    self.lifecycle
+                        .payer_refused(exchange, Some(peer), attempt, reason);
+                }
+                return Ok(payment_required());
             }
             let epoch = self.connected.epoch(peer);
             if let Some(id) = self.pop_ready_ticket(&key) {
