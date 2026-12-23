@@ -956,6 +956,9 @@ impl Engine {
             id: id.clone(),
         };
         let final_invoice = bill.invoice.clone();
+        // A bill already refused may arrive again; only the refusal itself
+        // pauses the seller.
+        let refused_before = self.service.ledger.over_cap_refusal(&id)?.is_some();
         let settled = self
             .service
             .settle_final(SettleFinalRequest {
@@ -972,7 +975,9 @@ impl Engine {
                 if self.service.ledger.over_cap_refusal(&id)?.is_none() {
                     return Err(error);
                 }
-                self.pause_over_cap_seller(peer)?;
+                if !refused_before {
+                    self.pause_over_cap_seller(peer)?;
+                }
                 // Closed like an audit-withheld final; an uncertain deposit is
                 // retried by recovery, and the refusal keeps it unpaid.
                 crate::diagnostics::record_error(&error);
@@ -1173,6 +1178,11 @@ impl Engine {
         if let Message::Hello { models, .. } = self.hello(peer)
             && !models.contains(&terms.model)
         {
+            return Ok(vec![]);
+        }
+        // Nor to a seller whose bill was just refused: its quote may have been
+        // on the way.
+        if self.over_cap_pause(peer)?.is_some() {
             return Ok(vec![]);
         }
         ensure!(
@@ -1964,10 +1974,20 @@ impl Engine {
             || pricing.output_msat_per_million > ceiling.output)
             .then_some(ceiling))
     }
+    /// The most a request starting now may cost: the ledger's limit, lowered
+    /// by this plugin's `cap_msat` when set.
+    fn effective_limit(&self) -> Result<u64> {
+        let limit = self.service.ledger.current_request_limit()?;
+        Ok(if self.cap_msat > 0 {
+            limit.min(self.cap_msat)
+        } else {
+            limit
+        })
+    }
     /// Stop buying from `peer` after refusing its bill, and wake the requests
     /// waiting on it.
     fn pause_over_cap_seller(&self, peer: &str) -> Result<()> {
-        let limit = self.service.ledger.current_request_limit()?;
+        let limit = self.effective_limit()?;
         self.over_cap_sellers
             .lock_unpoisoned()
             .insert(peer.to_owned(), limit);
@@ -1980,7 +2000,7 @@ impl Engine {
         let Some(paused_at) = self.over_cap_sellers.lock_unpoisoned().get(peer).copied() else {
             return Ok(None);
         };
-        if self.service.ledger.current_request_limit()? <= paused_at {
+        if self.effective_limit()? <= paused_at {
             return Ok(Some(paused_at));
         }
         self.over_cap_sellers.lock_unpoisoned().remove(peer);

@@ -5697,6 +5697,8 @@ async fn a_refused_bill_pauses_the_seller_until_the_limit_is_raised() {
         .await
         .unwrap()
         .unwrap();
+    let resend: Message =
+        serde_json::from_value(serde_json::to_value(&settlement).unwrap()).unwrap();
     f.buyer.channel("seller", settlement).await.unwrap();
     let sends = f.network.sends.load(Ordering::SeqCst);
 
@@ -5715,6 +5717,41 @@ async fn a_refused_bill_pauses_the_seller_until_the_limit_is_raised() {
     assert!(f.buyer.over_cap_seller_refusal("seller").unwrap().is_some());
     cap_each_request(&f, 90_000);
     assert!(f.buyer.over_cap_seller_refusal("seller").unwrap().is_none());
+    // The refused bill arriving again does not pause the seller anew.
+    f.buyer.channel("seller", resend).await.unwrap();
+    assert!(f.buyer.over_cap_seller_refusal("seller").unwrap().is_none());
+}
+
+/// A seller's quote that arrives after its bill was refused is not paid, and
+/// the plugin's own cap bounds what counts as a raise.
+#[tokio::test]
+async fn a_paused_seller_gets_no_deposit_and_the_plugin_cap_holds_the_pause() {
+    let mut f = Fixture::new();
+    f.buyer.cap_msat = 1_000;
+    cap_each_request(&f, 1_000);
+    f.dispatch().await;
+    let late = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    f.seller.gate(&gate("cold", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "cold",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller", settlement).await.unwrap();
+    let sends = f.network.sends.load(Ordering::SeqCst);
+    assert!(f.buyer.channel("seller", late).await.unwrap().is_empty());
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
+    cap_each_request(&f, 90_000);
+    assert!(f.buyer.over_cap_seller_refusal("seller").unwrap().is_some());
 }
 
 /// The next request is admitted while the current one runs; a limit raised
@@ -5738,6 +5775,10 @@ async fn a_limit_raised_before_a_ready_request_starts_applies_to_it() {
     assert_eq!(decision.decision, Decision::Abstain);
     let ledger = &f.buyer.service.ledger;
     assert_eq!(ledger.unpinned_request_limit(&id).unwrap(), Some(90_000));
+    // A raise that is gone by the next start does not stick.
+    cap_each_request(&f, 1_000);
+    ledger.raise_request_limit(&id).unwrap();
+    assert_eq!(ledger.unpinned_request_limit(&id).unwrap(), Some(1_000));
 }
 
 #[test]

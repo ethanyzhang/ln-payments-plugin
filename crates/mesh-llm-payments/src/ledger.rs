@@ -296,21 +296,23 @@ impl Ledger {
     }
 
     /// Request `id` is about to start. It was admitted ahead of time, so a
-    /// limit the payer has raised since then applies to it; a lowered one
-    /// does not move the limit it was admitted under.
+    /// limit the payer has raised since then applies to it. The limit it was
+    /// admitted under stays its floor, and is what a later start goes back to
+    /// if the raise is gone by then.
     pub fn raise_request_limit(&self, id: &str) -> Result<()> {
-        let (Some(terms), Some(frozen)) = (self.request_terms(id)?, self.request_cap(id)?) else {
+        let admitted = self.get_setting(&format!("metered-limit/{id}"))?;
+        let (Some(terms), Some(admitted)) = (self.request_terms(id)?, admitted) else {
             return Ok(());
         };
-        let limit = terms.max_total_msat.min(self.current_request_limit()?);
-        if limit <= frozen || self.get_setting(&format!("metered-limit/{id}"))?.is_none() {
-            return Ok(());
-        }
+        let limit = terms
+            .max_total_msat
+            .min(self.current_request_limit()?)
+            .max(admitted.parse()?);
         self.lock()?.execute(
             "UPDATE requests SET cap=?1 WHERE id=?2",
             params![sql_amount(limit)?, id],
         )?;
-        self.set_setting(&format!("metered-limit/{id}"), &limit.to_string())
+        Ok(())
     }
 
     /// Make request `id` look admitted before the limit existed.
