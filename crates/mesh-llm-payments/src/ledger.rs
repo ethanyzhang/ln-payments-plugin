@@ -466,10 +466,10 @@ impl Ledger {
             existing_terms == terms_json,
             "request identity reused with different payment terms"
         );
-        transaction.execute(
+        let newly_admitted = transaction.execute(
             "INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
             params![admission_key, admission_json],
-        )?;
+        )? == 1;
         let existing_admission: String = transaction.query_row(
             "SELECT value FROM settings WHERE key=?",
             [&admission_key],
@@ -481,6 +481,12 @@ impl Ledger {
                 r.get(0)
             })?;
         if state == "approved" {
+            // Only a metered admission's own replay: an approval made another
+            // way carries no cap.
+            ensure!(
+                !newly_admitted,
+                "request cannot be approved in state {state}"
+            );
             if admission.deposit_msat > 0 && terms.expires_at_ms <= now_ms {
                 let has_deposit_charge: bool = transaction.query_row(
                     "SELECT EXISTS(SELECT 1 FROM charges WHERE request_id=?1 AND segment=0)",

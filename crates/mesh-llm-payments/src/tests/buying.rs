@@ -1380,3 +1380,126 @@ fn a_policy_stored_before_the_cap_reads_with_the_default() -> Result<()> {
     assert_eq!(old.request_cap_msat(), DEFAULT_REQUEST_CAP_MSAT);
     Ok(())
 }
+
+#[tokio::test]
+async fn an_approval_made_without_the_cap_is_not_a_metered_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_wallet, service) = open(dir.path());
+    let terms = local("r", 90_000);
+    service.authorize_terms(&terms).await?;
+    let admitted = service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            terms,
+            admission: admission("r", 0),
+        })
+        .await;
+    assert!(admitted.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_admission_replay_keeps_the_cap_it_was_admitted_under() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_wallet, service) = open(dir.path());
+    let request = AcceptAdmissionRequest {
+        billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+        terms: local("r", 90_000),
+        admission: admission("r", 0),
+    };
+    let under = |max_request_msat| Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        max_request_msat: Some(max_request_msat),
+        ..Default::default()
+    };
+    service.ledger.set_policy(&under(1_099))?;
+    service.accept_admission(request.clone()).await?;
+    service.ledger.set_policy(&under(50_000))?;
+    service.accept_admission(request).await?;
+    assert_eq!(service.ledger.request_cap("r")?, Some(1_099));
+    Ok(())
+}
+
+/// A refusal whose closure was lost (the deposit still uncertain, or a crash)
+/// is closed by either recovery entry point after a restart.
+#[tokio::test]
+async fn either_recovery_closes_a_refused_request_left_open() -> Result<()> {
+    for buyer_only in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (wallet, service) = open(dir.path());
+        capped(&service, 1_099, 0).await?;
+        service
+            .ledger
+            .refuse_over_cap("r", "Not paid: over the cap")?;
+        drop(service);
+        let service = PaymentService::with_provider(dir.path(), wallet.clone())?;
+        let response = if buyer_only {
+            service.reconcile_buyer().await?
+        } else {
+            service.reconcile().await?
+        };
+        assert!(response.approved.is_empty());
+        assert_eq!(
+            service.ledger.request_state("r")?.as_deref(),
+            Some("completed")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_uncertain_deposit_keeps_a_refused_request_open_and_unpaid() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    wallet.lose_response.store(true, Ordering::SeqCst);
+    wallet.lookup_unavailable.store(true, Ordering::SeqCst);
+    assert!(
+        capped(&service, 1_999, 1_000).await.is_err(),
+        "deposit unresolved"
+    );
+    let over = settlement(
+        "r",
+        Some((100, 1)),
+        Some(1_010),
+        1_000,
+        Some(invoice(21, 1_000)),
+    );
+    assert!(service.settle_final(over).await.is_err());
+    assert_eq!(
+        service.ledger.request_state("r")?.as_deref(),
+        Some("approved")
+    );
+    assert!(service.reconcile_buyer().await?.approved.is_empty());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1, "the deposit alone");
+    Ok(())
+}
+
+/// A payable bill and an over-cap one arriving together: one wins inside the
+/// ledger, so the request is never both refused and pinned.
+#[tokio::test]
+async fn a_refusal_and_a_payable_settlement_exclude_each_other() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    capped(&service, 1_100, 0).await?;
+    let at = settlement(
+        "r",
+        Some((100, 10)),
+        Some(1_100),
+        0,
+        Some(invoice(21, 1_100)),
+    );
+    let over = settlement(
+        "r",
+        Some((200, 0)),
+        Some(2_000),
+        0,
+        Some(invoice(22, 2_000)),
+    );
+    let (paid, refused) = tokio::join!(service.settle_final(at), service.settle_final(over));
+    assert!(refused.is_err());
+    let pinned = paid.is_ok();
+    assert_eq!(pinned, service.ledger.over_cap_refusal("r")?.is_none());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), usize::from(pinned));
+    Ok(())
+}

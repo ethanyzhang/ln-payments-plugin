@@ -71,7 +71,8 @@ The default policy is `free_only`: a fresh install does not authorize spending.
 The daily budget is not a per-request limit. The per-request cap is:
 `max_request_msat` in the policy, 15,000,000 msat (15,000 sat) when unset (a
 provisional default, ln-payments-plugin#33). A
-request's cap is the smaller of that and the daily budget at admission; it
+request's cap is the smallest of that, the daily budget at admission and the
+plugin's `cap_msat` when set; it
 counts the deposit plus the final (routing fees are not counted). A deposit or
 final above it is not paid.
 
