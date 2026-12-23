@@ -5714,3 +5714,44 @@ async fn a_replayed_admission_publishes_the_original_cap() {
         .expect("terms were published");
     assert_eq!(terms.amount_msat, 50_000);
 }
+
+/// An admission from before the limit existed, replayed after it did, is
+/// published with the limit in effect rather than the old cap.
+#[tokio::test]
+async fn a_replayed_earlier_admission_publishes_the_limit_in_effect() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    cap_each_request(&f, 50_000);
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let replay: Message =
+        serde_json::from_value(serde_json::to_value(&admission).unwrap()).unwrap();
+    f.buyer.channel("seller", admission).await.unwrap();
+    // As an earlier release left it: no frozen limit beside the request.
+    rusqlite::Connection::open(f._buyer_dir.path().join("payments.sqlite3"))
+        .unwrap()
+        .execute("DELETE FROM settings WHERE key LIKE 'metered-limit/%'", [])
+        .unwrap();
+    cap_each_request(&f, 20_000);
+    let paid = f.buyer.channel("seller", replay).await.unwrap().remove(0);
+    for reply in f.seller.channel("buyer", paid).await.unwrap() {
+        f.buyer.channel("seller", reply).await.unwrap();
+    }
+    f.buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("buyer-exchange"),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let terms = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|event| event.phase == "terms_accepted")
+        .expect("terms were published");
+    assert_eq!(terms.amount_msat, 20_000);
+}

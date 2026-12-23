@@ -1736,3 +1736,41 @@ async fn an_unsubmitted_deposit_from_before_the_limit_is_bounded_too() -> Result
     assert!(service.ledger.over_cap_refusal("r")?.is_some());
     Ok(())
 }
+
+/// A deposit prepared but never submitted before the upgrade: after a restart
+/// it is bounded by the limit now, and nothing reaches the wallet.
+#[tokio::test]
+async fn a_prepared_deposit_from_before_the_limit_is_not_submitted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            terms: local("r", 90_000),
+            admission: admission("r", 1_000),
+        })
+        .await?;
+    service.ledger.prepare_charge(&crate::ledger::Charge {
+        request_id: "r".into(),
+        segment: 0,
+        invoice: invoice(20, 1_000),
+        amount_msat: 1_000,
+        max_total_msat: 90_000,
+    })?;
+    service.ledger.forget_frozen_limit("r")?;
+    drop(service);
+    let service = PaymentService::with_provider(dir.path(), wallet.clone())?;
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        max_request_msat: Some(500),
+        ..Default::default()
+    })?;
+    let deposit = PayDepositRequest {
+        request_id: "r".into(),
+        invoice: invoice(20, 1_000),
+    };
+    assert!(service.pay_deposit(deposit).await.is_err());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
