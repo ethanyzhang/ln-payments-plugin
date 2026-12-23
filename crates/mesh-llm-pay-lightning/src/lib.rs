@@ -1996,18 +1996,17 @@ impl Engine {
     /// The limit `peer` is paused at, forgetting a pause the payer has since
     /// raised the limit past.
     fn over_cap_pause(&self, peer: &str) -> Result<Option<u64>> {
-        let Some(paused_at) = self.over_cap_sellers.lock_unpoisoned().get(peer).copied() else {
+        // Held across the comparison, so a pause recorded meanwhile cannot be
+        // the one dropped.
+        let mut paused = self.over_cap_sellers.lock_unpoisoned();
+        let Some(paused_at) = paused.get(peer).copied() else {
             return Ok(None);
         };
         if self.effective_limit()? <= paused_at {
             return Ok(Some(paused_at));
         }
-        // Only the pause just read: a newer refusal may have replaced it.
-        let mut paused = self.over_cap_sellers.lock_unpoisoned();
-        if paused.get(peer) == Some(&paused_at) {
-            paused.remove(peer);
-        }
-        Ok(paused.get(peer).copied())
+        paused.remove(peer);
+        Ok(None)
     }
     /// Buyer: refuse a request at once when `peer` is paused over the cap.
     pub fn over_cap_seller_refusal(&self, peer: &str) -> Result<Option<OpenAiExchangeDecision>> {

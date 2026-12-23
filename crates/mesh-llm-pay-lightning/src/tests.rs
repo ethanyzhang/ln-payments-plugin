@@ -5732,25 +5732,17 @@ async fn a_paused_seller_gets_no_deposit_and_the_plugin_cap_holds_the_pause() {
     let mut f = Fixture::new();
     f.buyer.cap_msat = 1_000;
     cap_each_request(&f, 1_000);
-    let served = f.dispatch().await;
-    f.seller.gate(&gate("cold", "buyer")).unwrap();
-    let (_, settlement) = f
-        .seller
-        .terminal(&terminal(
-            "cold",
-            json!({"prompt_tokens":2000,"completion_tokens":1000}),
-        ))
-        .await
-        .unwrap()
-        .unwrap();
+    f.buyer.pause_over_cap_seller("seller").unwrap();
+    // A first quote, on its way when the bill was refused: it asks a deposit.
     let late = f
         .seller
         .channel("buyer", Message::Quote)
         .await
         .unwrap()
         .remove(0);
-    assert!(matches!(&late, Message::Admission { terms, .. } if terms.id != served));
-    f.buyer.channel("seller", settlement).await.unwrap();
+    assert!(
+        matches!(&late, Message::Admission { terms, invoice: Some(_) } if terms.deposit_msat > 0)
+    );
     let sends = f.network.sends.load(Ordering::SeqCst);
     assert!(f.buyer.channel("seller", late).await.unwrap().is_empty());
     assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
