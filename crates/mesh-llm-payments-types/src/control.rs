@@ -24,8 +24,8 @@ pub enum ApprovalMode {
 pub const DEFAULT_RATE_CEILING: Option<(u64, u64)> = Some((100_000_000, 250_000_000));
 
 /// The most principal one request may cost (deposit plus final), when the payer
-/// sets no `max_request_msat`. TO BE RULED (ln-payments-plugin#33): this value
-/// is a placeholder and must not ship before the ruling.
+/// sets no `max_request_msat`: 15,000 sat (ln-payments-plugin#33). The daily
+/// budget bounds it further, so the limit in effect is the lower of the two.
 pub const DEFAULT_REQUEST_CAP_MSAT: u64 = 15_000_000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

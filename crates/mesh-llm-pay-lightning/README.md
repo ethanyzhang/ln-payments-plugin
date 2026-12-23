@@ -98,8 +98,7 @@ reached the provider. A second refusal fails closed.
 for built-in payments: `policy.mode = "automatic"` with daily budget left
 (`mesh-llm wallet policy --mode automatic --daily-budget-sats N`); the budget is
 daily, and the admission's `max_total_msat` is that budget, which the policy's
-`max_request_msat` (15,000,000 msat when unset, a provisional default,
-ln-payments-plugin#33) lowers into the request's cap:
+`max_request_msat` (15,000 sat, about $7.07 on 2026-12-23, when unset) lowers into the request's cap:
 a deposit or final above the cap is not paid. The static fields only narrow it: `buy_peers` (exact authenticated peer
 IDs) restricts which sellers are paid, `buy_prices` (same shape as `prices`)
 caps a seller's per-model rates, `cap_msat` when non-zero lowers the admission

@@ -1588,3 +1588,61 @@ async fn parallel_requests_can_pass_the_daily_budget_together() -> Result<()> {
     );
     Ok(())
 }
+
+/// Admit under the shipped per-request limit, settle one bill and say whether
+/// it was paid. Rates are 10 msat a token.
+async fn pays_under_default(daily_budget_msat: u64, bill_msat: u64) -> Result<bool> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(daily_budget_msat),
+        ..Default::default()
+    })?;
+    service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            terms: local("r", 90_000_000),
+            admission: admission("r", 0),
+        })
+        .await?;
+    let bill = settlement(
+        "r",
+        Some((bill_msat / 10, 0)),
+        Some(bill_msat),
+        0,
+        Some(invoice(21, bill_msat)),
+    );
+    let paid = service.settle_final(bill).await.is_ok();
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), usize::from(paid));
+    let status = service.ledger.policy_status(crate::now_ms())?;
+    let refused = status["refused_payments"].as_array().unwrap();
+    assert_eq!(refused.is_empty(), paid);
+    if let Some(entry) = refused.first() {
+        assert_eq!(entry["request_id"], "r");
+        let reason = entry["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("Not paid: this request costs "),
+            "{reason}"
+        );
+    }
+    Ok(paid)
+}
+
+/// ln-payments-plugin#33: 15,000 sat or the daily budget, whichever is lower.
+#[tokio::test]
+async fn the_limit_is_15000_sat_or_the_daily_budget_whichever_is_lower() -> Result<()> {
+    const SAT: u64 = 1_000;
+    for (budget_sat, limit_sat) in [(10_000, 10_000), (20_000, 15_000)] {
+        let budget = budget_sat * SAT;
+        assert!(
+            pays_under_default(budget, limit_sat * SAT).await?,
+            "{budget_sat}"
+        );
+        assert!(
+            !pays_under_default(budget, (limit_sat + 1) * SAT).await?,
+            "{budget_sat}"
+        );
+    }
+    Ok(())
+}

@@ -595,12 +595,13 @@ checked before admission.
 Each request has a per-request limit (its cap), not a daily one, fixed at
 admission: the smallest of the full daily budget (not what is left of it),
 the plugin's `cap_msat` when set, and the policy's `max_request_msat`
-(15,000,000 msat when unset; a provisional default
-awaiting its ruling in ln-payments-plugin#33). An admission whose deposit is above it is refused
+(15,000,000 msat, that is 15,000 sat or about $7.07 at $47,113.91 per BTC on
+2026-12-23, when unset). An admission whose deposit is above it is refused
 before payment. A settlement whose deposit plus final (after the minimum-payment
 rounding; routing fees are not counted) is above it is not paid: the refusal is
 recorded, the request closes, and no resent bill is paid. The seller sees an
-unpaid final. Requests running side by side are each checked against their own
+unpaid final. `mesh-llm wallet policy` lists the latest refused bills under
+`refused_payments`, each with its reason. Requests running side by side are each checked against their own
 cap, so together they can pass the daily budget.
 
 Each wallet payment still gets routing-fee headroom of

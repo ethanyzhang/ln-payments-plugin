@@ -400,6 +400,17 @@ impl Ledger {
         let (input, output) = policy.rate_ceiling();
         let rate_ceiling = (input != u64::MAX || output != u64::MAX)
             .then(|| serde_json::json!({"input": input, "output": output}));
+        let refused = connection
+            .prepare(
+                "SELECT substr(key, length('metered-over-cap/') + 1), value FROM settings
+                 WHERE key LIKE 'metered-over-cap/%' ORDER BY rowid DESC LIMIT 5",
+            )?
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "request_id": r.get::<_, String>(0)?, "reason": r.get::<_, String>(1)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(serde_json::json!({
             "mode": policy.mode, "daily_budget_msat": policy.daily_budget_msat,
             "max_input_msat_per_million": policy.max_input_msat_per_million,
@@ -412,6 +423,8 @@ impl Ledger {
                 .min(policy.daily_budget_msat.unwrap_or(u64::MAX)),
             "spent_today_msat": spent,
             "remaining_daily_budget_msat": remaining,
+            // The latest bills this node refused to pay as over the cap.
+            "refused_payments": refused,
         }))
     }
 
