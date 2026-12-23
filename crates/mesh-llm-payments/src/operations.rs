@@ -48,7 +48,19 @@ impl PaymentService {
     /// Seller receipts are independently observed by the plugin's paced worker.
     pub async fn reconcile_buyer(&self) -> Result<ReconcileResponse> {
         let _ = self.reconcile_pending().await;
-        self.approved_recoveries()
+        let mut response = self.approved_recoveries()?;
+        // A request refused as over its cap is owed nothing more: close it
+        // instead of asking its seller again.
+        let mut open = Vec::new();
+        for terms in response.approved {
+            if self.ledger.over_cap_refusal(&terms.id)?.is_some() {
+                let _ = self.finish_metered(&terms.id).await;
+            } else {
+                open.push(terms);
+            }
+        }
+        response.approved = open;
+        Ok(response)
     }
 
     fn approved_recoveries(&self) -> Result<ReconcileResponse> {

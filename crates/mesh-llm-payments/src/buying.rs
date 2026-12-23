@@ -127,9 +127,13 @@ impl PaymentService {
         let principal = admission.deposit_msat.checked_add(remaining);
         if principal.is_none_or(|total| total > cap) {
             let sentence = format!(
-                "Not paid: this request's bill of {bill} msat is above your per-request cap of {cap} msat"
+                "Not paid: this request costs {} msat (the deposit plus the final after the minimum payment), above your per-request cap of {cap} msat",
+                principal.map_or("too many".to_string(), |total| total.to_string())
             );
             self.ledger.refuse_over_cap(&request_id, &sentence)?;
+            // Closed here for every caller; a deposit still uncertain keeps it
+            // open until recovery resolves it.
+            let _ = self.finish_metered(&request_id).await;
             anyhow::bail!(sentence);
         }
         if let Some(invoice) = &invoice {

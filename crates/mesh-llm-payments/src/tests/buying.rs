@@ -6,6 +6,7 @@ use super::*;
 use mesh_llm_payments_types::contract::{
     AcceptAdmissionRequest, PayDepositRequest, SettleFinalRequest,
 };
+use mesh_llm_payments_types::control::DEFAULT_REQUEST_CAP_MSAT;
 use mesh_llm_payments_types::metered_wire::AdmissionTerms;
 use mesh_llm_payments_types::metering::MeteredUsage;
 
@@ -599,7 +600,7 @@ async fn admitted_final_within_its_cap_settles_after_daily_allowance_is_exhauste
     let (wallet, service) = open(dir.path());
     service.ledger.set_policy(&Policy {
         mode: ApprovalMode::Automatic,
-        daily_budget_msat: Some(1000),
+        daily_budget_msat: Some(11_000),
         ..Default::default()
     })?;
     service
@@ -615,6 +616,12 @@ async fn admitted_final_within_its_cap_settles_after_daily_allowance_is_exhauste
             invoice: invoice(20, 1000),
         })
         .await?;
+    // The day's allowance runs out after this admission.
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(1000),
+        ..Default::default()
+    })?;
     assert_eq!(service.ledger.available_budget(crate::now_ms())?, 0);
     assert!(service.authorize_terms(&local("new", 1000)).await.is_err());
     let final_request = settlement(
@@ -1190,5 +1197,186 @@ async fn expired_uncharged_deposit_reservation_releases_budget_and_cannot_be_pai
         service.ledger.request_state("expiring")?.as_deref(),
         Some("failed")
     );
+    Ok(())
+}
+
+/// ln-payments-plugin#33: an admission of request `r` under `request_cap`, its
+/// deposit of `deposit` msat paid.
+async fn capped(service: &PaymentService, request_cap: u64, deposit: u64) -> Result<()> {
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        max_request_msat: Some(request_cap),
+        ..Default::default()
+    })?;
+    service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            // The proposal asks for more than the payer's per-request cap.
+            terms: local("r", 90_000),
+            admission: admission("r", deposit),
+        })
+        .await?;
+    if deposit > 0 {
+        service
+            .pay_deposit(PayDepositRequest {
+                request_id: "r".into(),
+                invoice: invoice(20, deposit),
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bill_one_msat_over_the_cap_is_refused_and_stays_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    // 110 tokens at 10 msat: a bill of 1,100 msat against a cap of 1,099.
+    capped(&service, 1_099, 0).await?;
+    assert_eq!(service.ledger.request_cap("r")?, Some(1_099));
+    let over = settlement(
+        "r",
+        Some((100, 10)),
+        Some(1_100),
+        0,
+        Some(invoice(21, 1_100)),
+    );
+    let error = service.settle_final(over.clone()).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Not paid: this request costs 1100 msat (the deposit plus the final after the minimum payment), above your per-request cap of 1099 msat"
+    );
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
+    // A raised cap, a later smaller bill, an abandonment and a restart do not
+    // change it.
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        max_request_msat: Some(50_000),
+        ..Default::default()
+    })?;
+    drop(service);
+    let service = PaymentService::with_provider(dir.path(), wallet.clone())?;
+    assert!(service.settle_final(over).await.is_err());
+    let smaller = settlement(
+        "r",
+        Some((100, 0)),
+        Some(1_000),
+        0,
+        Some(invoice(22, 1_000)),
+    );
+    assert!(service.settle_final(smaller).await.is_err());
+    let abandoned = settlement("r", None, None, 0, None);
+    assert!(service.settle_final(abandoned).await.is_err());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(service.ledger.request_cap("r")?, Some(1_099));
+    // Closed, and recovery asks its seller nothing more.
+    assert_eq!(
+        service.ledger.request_state("r")?.as_deref(),
+        Some("completed")
+    );
+    assert!(service.reconcile_buyer().await?.approved.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bill_at_the_cap_is_paid_and_a_later_bill_does_not_replace_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    capped(&service, 1_100, 0).await?;
+    let at = settlement(
+        "r",
+        Some((100, 10)),
+        Some(1_100),
+        0,
+        Some(invoice(21, 1_100)),
+    );
+    service.settle_final(at).await?;
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+    let over = settlement(
+        "r",
+        Some((200, 0)),
+        Some(2_000),
+        0,
+        Some(invoice(22, 2_000)),
+    );
+    let error = service.settle_final(over).await.unwrap_err();
+    assert_eq!(error.to_string(), "seller changed the final settlement");
+    assert_eq!(service.ledger.over_cap_refusal("r")?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_cap_counts_the_remainder_after_the_minimum_payment() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    // A 1,000 msat deposit and a 1,010 msat bill cost 2,000 msat: the 10 msat
+    // remainder is raised to the 1,000 msat minimum.
+    capped(&service, 1_999, 1_000).await?;
+    let final_request = settlement(
+        "r",
+        Some((100, 1)),
+        Some(1_010),
+        1_000,
+        Some(invoice(21, 1_000)),
+    );
+    let error = service.settle_final(final_request).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Not paid: this request costs 2000 msat (the deposit plus the final after the minimum payment), above your per-request cap of 1999 msat"
+    );
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1, "the deposit alone");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deposit_over_the_cap_is_refused_before_it_is_paid() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    let error = capped(&service, 999, 1_000).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "seller deposit of 1000 msat is above this payer's per-request cap of 999 msat"
+    );
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
+    // Nothing is reserved, and the same proposal is admitted under a cap that
+    // holds it.
+    assert_eq!(service.ledger.available_budget(crate::now_ms())?, 100_000);
+    assert!(service.ledger.requests()?.is_empty());
+    capped(&service, 1_000, 1_000).await?;
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_daily_budget_bounds_the_cap_at_admission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_wallet, service) = open(dir.path());
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(2_000),
+        ..Default::default()
+    })?;
+    service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            terms: local("r", 90_000),
+            admission: admission("r", 0),
+        })
+        .await?;
+    assert_eq!(service.ledger.request_cap("r")?, Some(2_000));
+    assert_eq!(
+        service.ledger.policy_status(crate::now_ms())?["request_cap_msat"],
+        2_000
+    );
+    Ok(())
+}
+
+#[test]
+fn a_policy_stored_before_the_cap_reads_with_the_default() -> Result<()> {
+    let old: Policy = serde_json::from_str(r#"{"mode":"automatic","daily_budget_msat":500000}"#)?;
+    assert_eq!(old.max_request_msat, None);
+    assert_eq!(old.request_cap_msat(), DEFAULT_REQUEST_CAP_MSAT);
     Ok(())
 }

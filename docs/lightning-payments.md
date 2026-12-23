@@ -594,7 +594,8 @@ checked before admission.
 
 Each request has a cap, fixed at admission: the smallest of the daily budget,
 the plugin's `cap_msat` when set, and the policy's `max_request_msat`
-(15,000,000 msat when unset). An admission whose deposit is above it is refused
+(15,000,000 msat when unset; a provisional default
+awaiting its ruling in ln-payments-plugin#33). An admission whose deposit is above it is refused
 before payment. A settlement whose deposit plus final (after the minimum-payment
 rounding; routing fees are not counted) is above it is not paid: the refusal is
 recorded, the request closes, and no resent bill is paid. The seller sees an
@@ -707,7 +708,9 @@ Policy persists across restarts and mesh switches. `wallet policy` without flags
 reads it without changing it, returning `mode`, `daily_budget_msat`,
 `max_input_msat_per_million`, `max_output_msat_per_million` (as set, or null),
 `rate_ceiling_msat_per_million` (the ceiling in effect, or null when any rate is
-paid), `spent_today_msat` and `remaining_daily_budget_msat`. The latter
+paid), `max_request_msat` (as set, or null), `request_cap_msat` (what a request
+admitted now would be capped at, before the plugin's `cap_msat`),
+`spent_today_msat` and `remaining_daily_budget_msat`. The latter
 is the budget allowance, not a guarantee of wallet funds. Reading policy does not
 provision a wallet. Applications use the same `policy` command through
 `POST /api/wallet`; no second setting is required.

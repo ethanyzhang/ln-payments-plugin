@@ -296,6 +296,18 @@ impl Ledger {
         let value = serde_json::to_string(request)?;
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A refused request takes no outcome: refusing and pinning exclude
+        // each other inside their transactions.
+        let refused: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM settings WHERE key=?",
+                [format!("metered-over-cap/{}", request.request_id)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(sentence) = refused {
+            anyhow::bail!(sentence);
+        }
         transaction.execute(
             "INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
             params![key, value],
@@ -394,7 +406,10 @@ impl Ledger {
             "max_output_msat_per_million": policy.max_output_msat_per_million,
             "rate_ceiling_msat_per_million": rate_ceiling,
             "max_request_msat": policy.max_request_msat,
-            "request_cap_msat": policy.request_cap_msat(),
+            // What a request admitted now would be capped at.
+            "request_cap_msat": policy
+                .request_cap_msat()
+                .min(policy.daily_budget_msat.unwrap_or(u64::MAX)),
             "spent_today_msat": spent,
             "remaining_daily_budget_msat": remaining,
         }))
@@ -439,20 +454,9 @@ impl Ledger {
         let admission_json = serde_json::to_string(admission)?;
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let policy: Policy = transaction
-            .query_row("SELECT value FROM settings WHERE key='policy'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?
-            .map(|j| serde_json::from_str(&j))
-            .transpose()?
-            .unwrap_or_default();
-        // The enforced cap: the proposed one, never above the payer's own.
-        // A replay keeps the row, so the cap is the one first admitted under.
-        let cap = terms.max_total_msat.min(policy.request_cap_msat());
         transaction.execute(
             "INSERT OR IGNORE INTO requests(id,terms,state,cap,spent) VALUES (?1,?2,'pending',?3,0)",
-            params![terms.id, terms_json, sql_amount(cap)?],
+            params![terms.id, terms_json, sql_amount(terms.max_total_msat)?],
         )?;
         let existing_terms: String =
             transaction.query_row("SELECT terms FROM requests WHERE id=?", [&terms.id], |r| {
@@ -500,21 +504,35 @@ impl Ledger {
             "request cannot be approved in state {state}"
         );
         ensure!(terms.expires_at_ms > now_ms, "request terms have expired");
+        let policy: Policy = transaction
+            .query_row("SELECT value FROM settings WHERE key='policy'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .map(|j| serde_json::from_str(&j))
+            .transpose()?
+            .unwrap_or_default();
         ensure!(
             policy.mode == ApprovalMode::Automatic,
             "paid inference is disabled by free-only policy"
         );
         policy.validate()?;
-        let cap: u64 =
-            transaction.query_row("SELECT cap FROM requests WHERE id=?", [&terms.id], |r| {
-                read_amount(r, 0)
-            })?;
+        let budget_msat = policy.daily_budget_msat.unwrap_or(0);
+        // The cap this request is admitted under, fixed here: the proposed
+        // one, never above the payer's per-request cap or daily budget.
+        let cap = terms
+            .max_total_msat
+            .min(policy.request_cap_msat())
+            .min(budget_msat);
         ensure!(
             admission.deposit_msat <= cap,
             "seller deposit of {} msat is above this payer's per-request cap of {cap} msat",
             admission.deposit_msat
         );
-        let budget_msat = policy.daily_budget_msat.unwrap_or(0);
+        transaction.execute(
+            "UPDATE requests SET cap=?1 WHERE id=?2",
+            params![sql_amount(cap)?, terms.id],
+        )?;
         let settled_today_msat = settled_today(&transaction, now_ms)?;
         let pending_deposits_msat = pending_metered_deposits(&transaction, &terms.id, now_ms)?;
         let committed_msat = settled_today_msat.saturating_add(pending_deposits_msat);
