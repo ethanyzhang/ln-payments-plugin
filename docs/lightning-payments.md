@@ -592,14 +592,16 @@ can overshoot: this is an eventually consistent admission limit, not a hard
 wallet ceiling. There are no prompt estimates, and wallet balance is not
 checked before admission.
 
-Each request has a cap, fixed at admission: the smallest of the daily budget,
+Each request has a per-request limit (its cap), not a daily one, fixed at
+admission: the smallest of the full daily budget (not what is left of it),
 the plugin's `cap_msat` when set, and the policy's `max_request_msat`
 (15,000,000 msat when unset; a provisional default
 awaiting its ruling in ln-payments-plugin#33). An admission whose deposit is above it is refused
 before payment. A settlement whose deposit plus final (after the minimum-payment
 rounding; routing fees are not counted) is above it is not paid: the refusal is
 recorded, the request closes, and no resent bill is paid. The seller sees an
-unpaid final.
+unpaid final. Requests running side by side are each checked against their own
+cap, so together they can pass the daily budget.
 
 Each wallet payment still gets routing-fee headroom of
 `max(3000 msat, 1% of the amount)` (`pricing::fee_allowance_msat`). This is not

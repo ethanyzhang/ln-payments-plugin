@@ -1514,3 +1514,77 @@ async fn a_refusal_and_a_payable_settlement_exclude_each_other() -> Result<()> {
     }
     Ok(())
 }
+
+/// Admit `id` with no deposit under a daily budget of 2,000 msat.
+async fn admit_under_2000(service: &PaymentService, id: &str) -> Result<()> {
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(2_000),
+        ..Default::default()
+    })?;
+    service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            terms: local(id, 2_000),
+            admission: admission(id, 0),
+        })
+        .await
+}
+
+/// The limit is the full daily budget, not what is left of it: a normal bill
+/// late in the day is paid.
+#[tokio::test]
+async fn a_bill_late_in_the_day_is_compared_with_the_full_daily_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    admit_under_2000(&service, "early").await?;
+    let early = settlement(
+        "early",
+        Some((190, 0)),
+        Some(1_900),
+        0,
+        Some(invoice(21, 1_900)),
+    );
+    service.settle_final(early).await?;
+    // Under 100 msat left of the day (fees count too).
+    assert!(service.ledger.available_budget(crate::now_ms())? <= 100);
+    admit_under_2000(&service, "late").await?;
+    let late = settlement(
+        "late",
+        Some((150, 0)),
+        Some(1_500),
+        0,
+        Some(invoice(22, 1_500)),
+    );
+    service.settle_final(late).await?;
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// It is a per-request limit, not a daily one: requests admitted side by side
+/// are each within it and together pass the daily budget.
+#[tokio::test]
+async fn parallel_requests_can_pass_the_daily_budget_together() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    admit_under_2000(&service, "one").await?;
+    admit_under_2000(&service, "two").await?;
+    for (id, number) in [("one", 21), ("two", 22)] {
+        let bill = settlement(
+            id,
+            Some((150, 0)),
+            Some(1_500),
+            0,
+            Some(invoice(number, 1_500)),
+        );
+        service.settle_final(bill).await?;
+    }
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        service.ledger.policy_status(crate::now_ms())?["spent_today_msat"]
+            .as_u64()
+            .map(|spent| spent >= 3_000),
+        Some(true)
+    );
+    Ok(())
+}
