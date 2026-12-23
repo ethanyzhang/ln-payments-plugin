@@ -4,7 +4,7 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::pricing::Pricing;
+use crate::{metering::PAYMENT_FLOOR_MSAT, pricing::Pricing};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -61,8 +61,9 @@ impl Policy {
             "a rate ceiling must be positive"
         );
         ensure!(
-            self.max_request_msat != Some(0),
-            "a per-request cap must be positive"
+            self.max_request_msat
+                .is_none_or(|cap| cap >= PAYMENT_FLOOR_MSAT),
+            "a per-request cap must be at least {PAYMENT_FLOOR_MSAT} msat, the smallest payment"
         );
         Ok(())
     }

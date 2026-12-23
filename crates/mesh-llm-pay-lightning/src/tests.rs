@@ -5680,6 +5680,78 @@ async fn a_late_audit_pass_does_not_pay_a_bill_over_the_cap() {
     );
 }
 
+/// A bill refused over the cap costs the daily budget nothing, so the seller
+/// is not bought from again until the payer raises the limit.
+#[tokio::test]
+async fn a_refused_bill_pauses_the_seller_until_the_limit_is_raised() {
+    let f = Fixture::new();
+    cap_each_request(&f, 1_000);
+    f.dispatch().await;
+    f.seller.gate(&gate("cold", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "cold",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller", settlement).await.unwrap();
+    let sends = f.network.sends.load(Ordering::SeqCst);
+
+    let wait = std::time::Duration::from_secs(1);
+    let refused = f
+        .buyer
+        .buyer_wait("seller", "model", None, wait)
+        .await
+        .unwrap();
+    assert_eq!(refused.status, Some(403));
+    assert!(refused.reason.unwrap().contains("max_request_msat"));
+    assert!(f.buyer.quote("seller", None).await.unwrap().is_empty());
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
+    // Lowering the limit does not lift the pause; raising it does.
+    cap_each_request(&f, 1_000);
+    assert!(f.buyer.over_cap_seller_refusal("seller").unwrap().is_some());
+    cap_each_request(&f, 90_000);
+    assert!(f.buyer.over_cap_seller_refusal("seller").unwrap().is_none());
+}
+
+/// The next request is admitted while the current one runs; a limit raised
+/// before it starts applies to it.
+#[tokio::test]
+async fn a_limit_raised_before_a_ready_request_starts_applies_to_it() {
+    let f = Fixture::new();
+    cap_each_request(&f, 1_000);
+    let id = f.prepare().await;
+    f.buyer
+        .channel("seller", Message::Ready { id: id.clone() })
+        .await
+        .unwrap();
+    cap_each_request(&f, 90_000);
+    let wait = std::time::Duration::from_secs(1);
+    let decision = f
+        .buyer
+        .buyer_wait("seller", "model", None, wait)
+        .await
+        .unwrap();
+    assert_eq!(decision.decision, Decision::Abstain);
+    let ledger = &f.buyer.service.ledger;
+    assert_eq!(ledger.unpinned_request_limit(&id).unwrap(), Some(90_000));
+}
+
+#[test]
+fn a_cap_below_the_smallest_payment_is_rejected() {
+    let policy = |max_request_msat| Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        max_request_msat: Some(max_request_msat),
+        ..Default::default()
+    };
+    assert!(policy(999).validate().is_err());
+    assert!(policy(1_000).validate().is_ok());
+}
+
 /// A replayed admission publishes the cap it was first admitted under.
 #[tokio::test]
 async fn a_replayed_admission_publishes_the_original_cap() {

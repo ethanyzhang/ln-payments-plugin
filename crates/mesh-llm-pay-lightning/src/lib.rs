@@ -495,6 +495,11 @@ pub struct Engine {
     /// (`MAX_REFUSED_PER_SELLER` each) so a seller cannot grow it with invented
     /// model names or crowd out other sellers.
     refused: std::sync::Mutex<BTreeMap<(String, String), (Pricing, std::time::Instant)>>,
+    /// Sellers whose bill was refused as over the per-request cap, with the
+    /// limit in effect then. A refused bill costs the daily budget nothing, so
+    /// the seller is not bought from again until the payer raises that limit
+    /// or the plugin restarts.
+    over_cap_sellers: std::sync::Mutex<BTreeMap<String, u64>>,
     /// `payment.lifecycle.v1` publisher for the other plugins on this node.
     pub lifecycle: lifecycle::Lifecycle,
     changed: tokio::sync::Notify,
@@ -541,6 +546,7 @@ impl Engine {
             ready_ids: Default::default(),
             buyer_dispatch: std::sync::Mutex::new(BuyerDispatchState::new(WANTED_PEERS)),
             refused: Default::default(),
+            over_cap_sellers: Default::default(),
             lifecycle: Default::default(),
             changed: Default::default(),
             receipt_schedule: Default::default(),
@@ -932,7 +938,12 @@ impl Engine {
         let _ = self.service.finish_metered(id).await;
     }
 
-    async fn settle_buyer_bill(&self, id: String, bill: FinalBill) -> Result<Option<Message>> {
+    async fn settle_buyer_bill(
+        &self,
+        peer: &str,
+        id: String,
+        bill: FinalBill,
+    ) -> Result<Option<Message>> {
         if !self
             .settlement_inflight
             .lock_unpoisoned()
@@ -961,6 +972,7 @@ impl Engine {
                 if self.service.ledger.over_cap_refusal(&id)?.is_none() {
                     return Err(error);
                 }
+                self.pause_over_cap_seller(peer)?;
                 // Closed like an audit-withheld final; an uncertain deposit is
                 // retried by recovery, and the refusal keeps it unpaid.
                 crate::diagnostics::record_error(&error);
@@ -1051,7 +1063,7 @@ impl Engine {
                     }
                     PendingAction::PayNow(bill) => {
                         return Ok(self
-                            .settle_buyer_bill(id, bill)
+                            .settle_buyer_bill(peer, id, bill)
                             .await?
                             .into_iter()
                             .collect());
@@ -1060,7 +1072,7 @@ impl Engine {
             }
         }
         Ok(self
-            .settle_buyer_bill(id, bill)
+            .settle_buyer_bill(peer, id, bill)
             .await?
             .into_iter()
             .collect())
@@ -1748,6 +1760,10 @@ impl Engine {
     async fn quote(&self, peer: &str, only: Option<&str>) -> Result<Vec<Message>> {
         let _quote = self.quote_lock(peer).await;
         let mut replies = vec![];
+        // No deposit goes to a seller whose bill was just refused.
+        if self.over_cap_pause(peer)?.is_some() {
+            return Ok(replies);
+        }
         let wanted: Option<BTreeSet<String>> = self
             .wanted
             .lock_unpoisoned()
@@ -1947,6 +1963,48 @@ impl Engine {
         Ok((pricing.input_msat_per_million > ceiling.input
             || pricing.output_msat_per_million > ceiling.output)
             .then_some(ceiling))
+    }
+    /// Stop buying from `peer` after refusing its bill, and wake the requests
+    /// waiting on it.
+    fn pause_over_cap_seller(&self, peer: &str) -> Result<()> {
+        let limit = self.service.ledger.current_request_limit()?;
+        self.over_cap_sellers
+            .lock_unpoisoned()
+            .insert(peer.to_owned(), limit);
+        self.changed.notify_waiters();
+        Ok(())
+    }
+    /// The limit `peer` is paused at, forgetting a pause the payer has since
+    /// raised the limit past.
+    fn over_cap_pause(&self, peer: &str) -> Result<Option<u64>> {
+        let Some(paused_at) = self.over_cap_sellers.lock_unpoisoned().get(peer).copied() else {
+            return Ok(None);
+        };
+        if self.service.ledger.current_request_limit()? <= paused_at {
+            return Ok(Some(paused_at));
+        }
+        self.over_cap_sellers.lock_unpoisoned().remove(peer);
+        Ok(None)
+    }
+    /// Buyer: refuse a request at once when `peer` is paused over the cap.
+    pub fn over_cap_seller_refusal(&self, peer: &str) -> Result<Option<OpenAiExchangeDecision>> {
+        Ok(self.over_cap_pause(peer)?.map(|limit| {
+            let message = format!(
+                "Not bought: this seller billed a request above your per-request cap of {limit} msat. Raise max_request_msat to buy from it again."
+            );
+            let header = ascii_json(&json!({
+                "channel": CHANNEL,
+                "refused": "request_above_cap",
+                "message": message,
+            }));
+            OpenAiExchangeDecision {
+                decision: Decision::Deny,
+                status: Some(403),
+                reason: Some(message),
+                response_headers: vec![(self.header.clone(), header)],
+                ..Default::default()
+            }
+        }))
     }
     /// Buyer: refuse a request at once when `peer`'s rates for `model` were
     /// refused and the current ceiling still refuses them. When the ceiling
@@ -2148,6 +2206,9 @@ impl Engine {
             {
                 return Ok(payment_required());
             }
+            if let Some(refusal) = self.over_cap_seller_refusal(peer)? {
+                return Ok(refusal);
+            }
             if let Some(refusal) = self.rate_refusal(peer, model)? {
                 return Ok(refusal);
             }
@@ -2166,6 +2227,10 @@ impl Engine {
                 if !matches!(refusal, Ok(None)) {
                     self.return_ready_ticket(key, id, epoch);
                     return refusal.map(|refusal| refusal.unwrap_or_else(payment_required));
+                }
+                if let Err(error) = self.service.ledger.raise_request_limit(&id) {
+                    self.return_ready_ticket(key, id, epoch);
+                    return Err(error);
                 }
                 // Persist the dispatch marker (and any receipt-audit pending
                 // gate) atomically outside the in-memory lock so disk fsync
@@ -2651,7 +2716,7 @@ impl Engine {
                     if bill_invoice_expired(&bill) {
                         self.finish_withheld_audit(&id, &peer, exchange, Some("invoice_expired"))
                             .await;
-                    } else if let Some(paid) = self.settle_buyer_bill(id, bill).await? {
+                    } else if let Some(paid) = self.settle_buyer_bill(&peer, id, bill).await? {
                         reply = Some((peer, paid));
                     }
                 }

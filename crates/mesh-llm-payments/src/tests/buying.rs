@@ -1334,10 +1334,11 @@ async fn the_cap_counts_the_remainder_after_the_minimum_payment() -> Result<()> 
 async fn a_deposit_over_the_cap_is_refused_before_it_is_paid() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (wallet, service) = open(dir.path());
-    let error = capped(&service, 999, 1_000).await.unwrap_err();
+    service.ledger.set_admission_deposit_msat(1_001)?;
+    let error = capped(&service, 1_000, 1_001).await.unwrap_err();
     assert_eq!(
         error.to_string(),
-        "seller deposit of 1000 msat is above this payer's per-request cap of 999 msat"
+        "seller deposit of 1001 msat is above this payer's per-request cap of 1000 msat"
     );
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
     // Nothing is reserved, and the same proposal is admitted under a cap that
@@ -1712,24 +1713,25 @@ async fn an_unsubmitted_deposit_from_before_the_limit_is_bounded_too() -> Result
         daily_budget_msat: Some(100_000),
         ..Default::default()
     })?;
+    service.ledger.set_admission_deposit_msat(2_000)?;
     service
         .accept_admission(AcceptAdmissionRequest {
             billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
             terms: local("r", 90_000),
-            admission: admission("r", 1_000),
+            admission: admission("r", 2_000),
         })
         .await?;
     service.ledger.forget_frozen_limit("r")?;
     service.ledger.set_policy(&Policy {
         mode: ApprovalMode::Automatic,
         daily_budget_msat: Some(100_000),
-        max_request_msat: Some(500),
+        max_request_msat: Some(1_000),
         ..Default::default()
     })?;
-    assert_eq!(service.ledger.unpinned_request_limit("r")?, Some(500));
+    assert_eq!(service.ledger.unpinned_request_limit("r")?, Some(1_000));
     let deposit = PayDepositRequest {
         request_id: "r".into(),
-        invoice: invoice(20, 1_000),
+        invoice: invoice(20, 2_000),
     };
     assert!(service.pay_deposit(deposit).await.is_err());
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
@@ -1743,18 +1745,19 @@ async fn an_unsubmitted_deposit_from_before_the_limit_is_bounded_too() -> Result
 async fn a_prepared_deposit_from_before_the_limit_is_not_submitted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (wallet, service) = open(dir.path());
+    service.ledger.set_admission_deposit_msat(2_000)?;
     service
         .accept_admission(AcceptAdmissionRequest {
             billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
             terms: local("r", 90_000),
-            admission: admission("r", 1_000),
+            admission: admission("r", 2_000),
         })
         .await?;
     service.ledger.prepare_charge(&crate::ledger::Charge {
         request_id: "r".into(),
         segment: 0,
-        invoice: invoice(20, 1_000),
-        amount_msat: 1_000,
+        invoice: invoice(20, 2_000),
+        amount_msat: 2_000,
         max_total_msat: 90_000,
     })?;
     service.ledger.forget_frozen_limit("r")?;
@@ -1763,12 +1766,12 @@ async fn a_prepared_deposit_from_before_the_limit_is_not_submitted() -> Result<(
     service.ledger.set_policy(&Policy {
         mode: ApprovalMode::Automatic,
         daily_budget_msat: Some(100_000),
-        max_request_msat: Some(500),
+        max_request_msat: Some(1_000),
         ..Default::default()
     })?;
     let deposit = PayDepositRequest {
         request_id: "r".into(),
-        invoice: invoice(20, 1_000),
+        invoice: invoice(20, 2_000),
     };
     assert!(service.pay_deposit(deposit).await.is_err());
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);

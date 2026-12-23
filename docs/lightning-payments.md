@@ -607,6 +607,13 @@ A request admitted before this limit existed is bounded by the limit in effect
 when its bill arrives; a settlement already committed is completed as it was. Requests running side by side are each checked against their own
 cap, so together they can pass the daily budget.
 
+`max_request_msat` must be at least 1,000 msat, the smallest payment. A request
+is often admitted before it starts; a limit raised in between applies to it.
+After refusing a seller's bill as over the limit, the payer buys nothing more
+from that seller until the limit in effect is raised or the plugin restarts,
+since a refused bill is not counted against the daily budget. Requests routed to
+that seller are answered 403 with `refused: request_above_cap`.
+
 Each wallet payment still gets routing-fee headroom of
 `max(3000 msat, 1% of the amount)` (`pricing::fee_allowance_msat`). This is not
 reserved against the daily budget. The wallet is told `amount + fee_allowance`

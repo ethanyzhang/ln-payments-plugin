@@ -438,6 +438,12 @@ async fn run_with_setup(
                     if let Some(decision) = engine.buyer_refusal(peer, model).await {
                         return Ok(decision);
                     }
+                    if let Some(decision) = engine
+                        .over_cap_seller_refusal(peer)
+                        .map_err(|error| internal_hook_error(&event, error))?
+                    {
+                        return Ok(decision);
+                    }
                     // Rates already refused above the ceiling: answer at once,
                     // before any quote or deposit.
                     if let Some(decision) = engine
