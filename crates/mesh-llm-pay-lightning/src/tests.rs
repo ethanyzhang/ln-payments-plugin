@@ -5710,7 +5710,10 @@ async fn a_refused_bill_pauses_the_seller_until_the_limit_is_raised() {
         .unwrap();
     assert_eq!(refused.status, Some(403));
     assert!(refused.reason.unwrap().contains("max_request_msat"));
-    assert!(f.buyer.quote("seller", None).await.unwrap().is_empty());
+    // The pause is on buying only: the seller may still buy from this node.
+    let ledger = &f.buyer.service.ledger;
+    ledger.set_pricing("model", Some(&price())).unwrap();
+    assert!(!f.buyer.quote("seller", None).await.unwrap().is_empty());
     assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
     // Lowering the limit does not lift the pause; raising it does.
     cap_each_request(&f, 1_000);
@@ -5729,13 +5732,7 @@ async fn a_paused_seller_gets_no_deposit_and_the_plugin_cap_holds_the_pause() {
     let mut f = Fixture::new();
     f.buyer.cap_msat = 1_000;
     cap_each_request(&f, 1_000);
-    f.dispatch().await;
-    let late = f
-        .seller
-        .channel("buyer", Message::Quote)
-        .await
-        .unwrap()
-        .remove(0);
+    let served = f.dispatch().await;
     f.seller.gate(&gate("cold", "buyer")).unwrap();
     let (_, settlement) = f
         .seller
@@ -5746,6 +5743,13 @@ async fn a_paused_seller_gets_no_deposit_and_the_plugin_cap_holds_the_pause() {
         .await
         .unwrap()
         .unwrap();
+    let late = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(matches!(&late, Message::Admission { terms, .. } if terms.id != served));
     f.buyer.channel("seller", settlement).await.unwrap();
     let sends = f.network.sends.load(Ordering::SeqCst);
     assert!(f.buyer.channel("seller", late).await.unwrap().is_empty());
@@ -5779,6 +5783,20 @@ async fn a_limit_raised_before_a_ready_request_starts_applies_to_it() {
     cap_each_request(&f, 1_000);
     ledger.raise_request_limit(&id).unwrap();
     assert_eq!(ledger.unpinned_request_limit(&id).unwrap(), Some(1_000));
+    cap_each_request(&f, 90_000);
+    ledger.raise_request_limit(&id).unwrap();
+    f.seller.gate(&gate("cold", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "cold",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    f.buyer.channel("seller", settlement).await.unwrap();
+    assert!(ledger.over_cap_refusal(&id).unwrap().is_none());
 }
 
 #[test]

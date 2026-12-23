@@ -1770,10 +1770,6 @@ impl Engine {
     async fn quote(&self, peer: &str, only: Option<&str>) -> Result<Vec<Message>> {
         let _quote = self.quote_lock(peer).await;
         let mut replies = vec![];
-        // No deposit goes to a seller whose bill was just refused.
-        if self.over_cap_pause(peer)?.is_some() {
-            return Ok(replies);
-        }
         let wanted: Option<BTreeSet<String>> = self
             .wanted
             .lock_unpoisoned()
@@ -1988,9 +1984,12 @@ impl Engine {
     /// waiting on it.
     fn pause_over_cap_seller(&self, peer: &str) -> Result<()> {
         let limit = self.effective_limit()?;
-        self.over_cap_sellers
-            .lock_unpoisoned()
-            .insert(peer.to_owned(), limit);
+        // Another in-flight bill may have paused it at a higher limit; keep
+        // that one.
+        let mut paused = self.over_cap_sellers.lock_unpoisoned();
+        let paused_at = paused.entry(peer.to_owned()).or_insert(limit);
+        *paused_at = (*paused_at).max(limit);
+        drop(paused);
         self.changed.notify_waiters();
         Ok(())
     }
@@ -2003,8 +2002,12 @@ impl Engine {
         if self.effective_limit()? <= paused_at {
             return Ok(Some(paused_at));
         }
-        self.over_cap_sellers.lock_unpoisoned().remove(peer);
-        Ok(None)
+        // Only the pause just read: a newer refusal may have replaced it.
+        let mut paused = self.over_cap_sellers.lock_unpoisoned();
+        if paused.get(peer) == Some(&paused_at) {
+            paused.remove(peer);
+        }
+        Ok(paused.get(peer).copied())
     }
     /// Buyer: refuse a request at once when `peer` is paused over the cap.
     pub fn over_cap_seller_refusal(&self, peer: &str) -> Result<Option<OpenAiExchangeDecision>> {
