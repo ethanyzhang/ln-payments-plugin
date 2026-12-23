@@ -600,8 +600,11 @@ the plugin's `cap_msat` when set, and the policy's `max_request_msat`
 before payment. A settlement whose deposit plus final (after the minimum-payment
 rounding; routing fees are not counted) is above it is not paid: the refusal is
 recorded, the request closes, and no resent bill is paid. The seller sees an
-unpaid final. `mesh-llm wallet policy` lists the latest refused bills under
-`refused_payments`, each with its reason. Requests running side by side are each checked against their own
+unpaid final. The latest refused bills are listed under `refused_payments`,
+each with its reason, by
+`mesh-llm plugins call pay-lightning control --input '{"command":"policy"}'`.
+A request admitted before this limit existed is bounded by the limit in effect
+when its bill arrives; a settlement already committed is completed as it was. Requests running side by side are each checked against their own
 cap, so together they can pass the daily budget.
 
 Each wallet payment still gets routing-fee headroom of

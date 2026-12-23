@@ -120,12 +120,9 @@ impl PaymentService {
         let remaining = final_invoice_msat(bill, deposit_applied_msat, admission.min_payment_msat);
         // What the request costs in all: the deposit (paid in full) and the
         // remainder after the minimum-payment rounding.
-        let cap = self
-            .ledger
-            .request_cap(&request_id)?
-            .context("unknown metered admission")?;
+        let limit = self.ledger.unpinned_request_limit(&request_id)?;
         let principal = admission.deposit_msat.checked_add(remaining);
-        if principal.is_none_or(|total| total > cap) {
+        if let Some(cap) = limit.filter(|cap| principal.is_none_or(|total| total > *cap)) {
             let sentence = format!(
                 "Not paid: this request costs {} msat (the deposit plus the final after the minimum payment), above your per-request cap of {cap} msat",
                 principal.map_or("too many".to_string(), |total| total.to_string())

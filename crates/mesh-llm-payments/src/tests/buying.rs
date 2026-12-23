@@ -1646,3 +1646,59 @@ async fn the_limit_is_15000_sat_or_the_daily_budget_whichever_is_lower() -> Resu
     }
     Ok(())
 }
+
+/// A request admitted before the limit existed holds the old, larger cap: the
+/// limit in effect now bounds it.
+#[tokio::test]
+async fn an_admission_from_before_the_limit_is_bounded_at_settlement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    capped(&service, 90_000, 0).await?;
+    service.ledger.forget_frozen_limit("r")?;
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        max_request_msat: Some(1_000),
+        ..Default::default()
+    })?;
+    let over = settlement(
+        "r",
+        Some((200, 0)),
+        Some(2_000),
+        0,
+        Some(invoice(21, 2_000)),
+    );
+    assert!(service.settle_final(over).await.is_err());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// A settlement committed before the upgrade is finished as it was, not
+/// refused: replaying it does not fail.
+#[tokio::test]
+async fn a_settlement_pinned_before_the_limit_still_completes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    capped(&service, 90_000, 0).await?;
+    let bill = || {
+        settlement(
+            "r",
+            Some((200, 0)),
+            Some(2_000),
+            0,
+            Some(invoice(21, 2_000)),
+        )
+    };
+    service.settle_final(bill()).await?;
+    service.ledger.forget_frozen_limit("r")?;
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        max_request_msat: Some(1_000),
+        ..Default::default()
+    })?;
+    service.settle_final(bill()).await?;
+    assert!(service.ledger.over_cap_refusal("r")?.is_none());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1, "paid once");
+    Ok(())
+}

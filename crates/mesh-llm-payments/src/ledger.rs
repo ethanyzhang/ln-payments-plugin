@@ -263,6 +263,39 @@ impl Ledger {
             .optional()?)
     }
 
+    /// The most request `id` may still be billed; `None` once its settlement
+    /// is pinned, since a committed one is finished as it was. A request
+    /// admitted before the limit existed has no frozen one, so the limit in
+    /// effect now bounds it.
+    pub(crate) fn unpinned_request_limit(&self, id: &str) -> Result<Option<u64>> {
+        if self
+            .get_setting(&format!("metered-settlement/{id}"))?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let stored = self.request_cap(id)?.context("unknown metered admission")?;
+        if self.get_setting(&format!("metered-limit/{id}"))?.is_some() {
+            return Ok(Some(stored));
+        }
+        let policy = self.policy()?;
+        Ok(Some(
+            stored
+                .min(policy.request_cap_msat())
+                .min(policy.daily_budget_msat.unwrap_or(u64::MAX)),
+        ))
+    }
+
+    /// Make request `id` look admitted before the limit existed.
+    #[cfg(test)]
+    pub(crate) fn forget_frozen_limit(&self, id: &str) -> Result<()> {
+        self.lock()?.execute(
+            "DELETE FROM settings WHERE key=?",
+            [format!("metered-limit/{id}")],
+        )?;
+        Ok(())
+    }
+
     /// Why request `id`'s final was refused as over its cap, if it was.
     pub fn over_cap_refusal(&self, id: &str) -> Result<Option<String>> {
         self.get_setting(&format!("metered-over-cap/{id}"))
@@ -551,6 +584,10 @@ impl Ledger {
         transaction.execute(
             "UPDATE requests SET cap=?1 WHERE id=?2",
             params![sql_amount(cap)?, terms.id],
+        )?;
+        transaction.execute(
+            "INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
+            params![format!("metered-limit/{}", terms.id), cap.to_string()],
         )?;
         let settled_today_msat = settled_today(&transaction, now_ms)?;
         let pending_deposits_msat = pending_metered_deposits(&transaction, &terms.id, now_ms)?;
