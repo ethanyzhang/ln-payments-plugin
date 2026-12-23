@@ -1680,16 +1680,14 @@ async fn a_settlement_pinned_before_the_limit_still_completes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (wallet, service) = open(dir.path());
     capped(&service, 90_000, 0).await?;
-    let bill = || {
-        settlement(
-            "r",
-            Some((200, 0)),
-            Some(2_000),
-            0,
-            Some(invoice(21, 2_000)),
-        )
-    };
-    service.settle_final(bill()).await?;
+    let bill = settlement(
+        "r",
+        Some((200, 0)),
+        Some(2_000),
+        0,
+        Some(invoice(21, 2_000)),
+    );
+    service.settle_final(bill.clone()).await?;
     service.ledger.forget_frozen_limit("r")?;
     service.ledger.set_policy(&Policy {
         mode: ApprovalMode::Automatic,
@@ -1697,8 +1695,44 @@ async fn a_settlement_pinned_before_the_limit_still_completes() -> Result<()> {
         max_request_msat: Some(1_000),
         ..Default::default()
     })?;
-    service.settle_final(bill()).await?;
+    service.settle_final(bill).await?;
     assert!(service.ledger.over_cap_refusal("r")?.is_none());
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 1, "paid once");
+    Ok(())
+}
+
+/// A deposit of an earlier admission that was never submitted is bounded by the
+/// limit now, and the limit published for it is that one.
+#[tokio::test]
+async fn an_unsubmitted_deposit_from_before_the_limit_is_bounded_too() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (wallet, service) = open(dir.path());
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        ..Default::default()
+    })?;
+    service
+        .accept_admission(AcceptAdmissionRequest {
+            billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
+            terms: local("r", 90_000),
+            admission: admission("r", 1_000),
+        })
+        .await?;
+    service.ledger.forget_frozen_limit("r")?;
+    service.ledger.set_policy(&Policy {
+        mode: ApprovalMode::Automatic,
+        daily_budget_msat: Some(100_000),
+        max_request_msat: Some(500),
+        ..Default::default()
+    })?;
+    assert_eq!(service.ledger.unpinned_request_limit("r")?, Some(500));
+    let deposit = PayDepositRequest {
+        request_id: "r".into(),
+        invoice: invoice(20, 1_000),
+    };
+    assert!(service.pay_deposit(deposit).await.is_err());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 0);
+    assert!(service.ledger.over_cap_refusal("r")?.is_some());
     Ok(())
 }

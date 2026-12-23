@@ -267,7 +267,7 @@ impl Ledger {
     /// is pinned, since a committed one is finished as it was. A request
     /// admitted before the limit existed has no frozen one, so the limit in
     /// effect now bounds it.
-    pub(crate) fn unpinned_request_limit(&self, id: &str) -> Result<Option<u64>> {
+    pub fn unpinned_request_limit(&self, id: &str) -> Result<Option<u64>> {
         if self
             .get_setting(&format!("metered-settlement/{id}"))?
             .is_some()

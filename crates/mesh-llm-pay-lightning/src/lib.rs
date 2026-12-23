@@ -1233,7 +1233,11 @@ impl Engine {
             return Err(error);
         }
         // The cap the ledger enforces, which a replay keeps from the first admission.
-        let cap = self.service.ledger.request_cap(&terms.id)?.unwrap_or(cap);
+        let ledger = &self.service.ledger;
+        let cap = match ledger.unpinned_request_limit(&terms.id)? {
+            Some(limit) => limit,
+            None => ledger.request_cap(&terms.id)?.unwrap_or(cap),
+        };
         let Some(invoice) = invoice else {
             self.lifecycle.payer_admitted(&terms, cap, None);
             return Ok(vec![Message::Paid { id: terms.id }]);

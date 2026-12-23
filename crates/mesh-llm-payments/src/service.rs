@@ -219,6 +219,21 @@ impl PaymentService {
             state != "retired",
             "payment retired before submission; nothing is owed"
         );
+        // A deposit prepared before the limit existed is bounded by it too;
+        // one already submitted is only observed.
+        if state == "prepared"
+            && charge.segment == 0
+            && self.is_metered_buyer_request(&charge.request_id)?
+        {
+            let limit = self.ledger.unpinned_request_limit(&charge.request_id)?;
+            if let Some(cap) = limit.filter(|cap| charge.invoice.amount_msat > Some(*cap)) {
+                let sentence =
+                    format!("Not paid: the deposit is above your per-request cap of {cap} msat");
+                self.ledger.fail_unsubmitted(&charge.invoice.payment_hash)?;
+                self.ledger.refuse_over_cap(&charge.request_id, &sentence)?;
+                anyhow::bail!(sentence);
+            }
+        }
         let wallet = self.wallet().await?;
         // A prepared charge was never submitted, so skip the lookup. If the
         // invoice was paid outside this service, `pay` recovers that payment.
