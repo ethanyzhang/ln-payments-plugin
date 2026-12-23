@@ -253,6 +253,40 @@ impl Ledger {
         Ok(())
     }
 
+    /// The cap request `id` was admitted under.
+    pub fn request_cap(&self, id: &str) -> Result<Option<u64>> {
+        Ok(self
+            .lock()?
+            .query_row("SELECT cap FROM requests WHERE id=?", [id], |r| {
+                read_amount(r, 0)
+            })
+            .optional()?)
+    }
+
+    /// Why request `id`'s final was refused as over its cap, if it was.
+    pub fn over_cap_refusal(&self, id: &str) -> Result<Option<String>> {
+        self.get_setting(&format!("metered-over-cap/{id}"))
+    }
+
+    /// Durably refuse request `id`'s final as over its cap. A settlement
+    /// already pinned stands: a later, different bill does not replace it.
+    pub(crate) fn refuse_over_cap(&self, id: &str, sentence: &str) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pinned: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?)",
+            [format!("metered-settlement/{id}")],
+            |r| r.get(0),
+        )?;
+        ensure!(!pinned, "seller changed the final settlement");
+        transaction.execute(
+            "INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
+            params![format!("metered-over-cap/{id}"), sentence],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Atomically retain the first validated buyer outcome, including zero-charge outcomes.
     pub(crate) fn pin_buyer_settlement(
         &self,
@@ -359,6 +393,8 @@ impl Ledger {
             "max_input_msat_per_million": policy.max_input_msat_per_million,
             "max_output_msat_per_million": policy.max_output_msat_per_million,
             "rate_ceiling_msat_per_million": rate_ceiling,
+            "max_request_msat": policy.max_request_msat,
+            "request_cap_msat": policy.request_cap_msat(),
             "spent_today_msat": spent,
             "remaining_daily_budget_msat": remaining,
         }))
@@ -403,9 +439,20 @@ impl Ledger {
         let admission_json = serde_json::to_string(admission)?;
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let policy: Policy = transaction
+            .query_row("SELECT value FROM settings WHERE key='policy'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .map(|j| serde_json::from_str(&j))
+            .transpose()?
+            .unwrap_or_default();
+        // The enforced cap: the proposed one, never above the payer's own.
+        // A replay keeps the row, so the cap is the one first admitted under.
+        let cap = terms.max_total_msat.min(policy.request_cap_msat());
         transaction.execute(
             "INSERT OR IGNORE INTO requests(id,terms,state,cap,spent) VALUES (?1,?2,'pending',?3,0)",
-            params![terms.id, terms_json, sql_amount(terms.max_total_msat)?],
+            params![terms.id, terms_json, sql_amount(cap)?],
         )?;
         let existing_terms: String =
             transaction.query_row("SELECT terms FROM requests WHERE id=?", [&terms.id], |r| {
@@ -453,20 +500,20 @@ impl Ledger {
             "request cannot be approved in state {state}"
         );
         ensure!(terms.expires_at_ms > now_ms, "request terms have expired");
-        let policy_json: Option<String> = transaction
-            .query_row("SELECT value FROM settings WHERE key='policy'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let policy: Policy = policy_json
-            .map(|j| serde_json::from_str(&j))
-            .transpose()?
-            .unwrap_or_default();
         ensure!(
             policy.mode == ApprovalMode::Automatic,
             "paid inference is disabled by free-only policy"
         );
         policy.validate()?;
+        let cap: u64 =
+            transaction.query_row("SELECT cap FROM requests WHERE id=?", [&terms.id], |r| {
+                read_amount(r, 0)
+            })?;
+        ensure!(
+            admission.deposit_msat <= cap,
+            "seller deposit of {} msat is above this payer's per-request cap of {cap} msat",
+            admission.deposit_msat
+        );
         let budget_msat = policy.daily_budget_msat.unwrap_or(0);
         let settled_today_msat = settled_today(&transaction, now_ms)?;
         let pending_deposits_msat = pending_metered_deposits(&transaction, &terms.id, now_ms)?;

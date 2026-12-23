@@ -100,6 +100,7 @@ mod tests {
             daily_budget_msat: Some(500_000),
             max_input_msat_per_million: input,
             max_output_msat_per_million: output,
+            max_request_msat: None,
         }
     }
 

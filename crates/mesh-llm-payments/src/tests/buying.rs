@@ -594,8 +594,7 @@ async fn discounted_subsat_final_survives_both_restarts_and_pays_once() -> Resul
 }
 
 #[tokio::test]
-async fn admitted_final_settles_above_legacy_cap_after_daily_allowance_is_exhausted() -> Result<()>
-{
+async fn admitted_final_within_its_cap_settles_after_daily_allowance_is_exhausted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (wallet, service) = open(dir.path());
     service.ledger.set_policy(&Policy {
@@ -606,7 +605,7 @@ async fn admitted_final_settles_above_legacy_cap_after_daily_allowance_is_exhaus
     service
         .accept_admission(AcceptAdmissionRequest {
             billing_revision: mesh_llm_payments_types::contract::BillingRevision::V3,
-            terms: local("r", 1000),
+            terms: local("r", 11_000),
             admission: admission("r", 1000),
         })
         .await?;

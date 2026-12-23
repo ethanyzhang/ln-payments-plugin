@@ -2191,6 +2191,7 @@ fn set_ceiling(f: &Fixture, input: Option<u64>, output: Option<u64>) {
             daily_budget_msat: Some(100_000),
             max_input_msat_per_million: input,
             max_output_msat_per_million: output,
+            max_request_msat: None,
         })
         .unwrap();
 }
@@ -5576,4 +5577,81 @@ async fn seller_blocks_buyer_after_three_audit_withheld_final_invoices() {
         f.seller.gate(&gate("ex-fourth", "buyer")).unwrap().status,
         Some(402)
     );
+}
+
+/// ln-payments-plugin#33: an honest seller's bill against a buyer whose cap is
+/// one msat short of it is not paid, the request closes, and a resent bill
+/// stays unpaid even after the cap is raised.
+#[tokio::test]
+async fn a_bill_over_the_per_request_cap_closes_the_request_unpaid() {
+    let f = Fixture::new();
+    f.dispatch().await;
+    f.seller.gate(&gate("cold", "buyer")).unwrap();
+    let (_, settlement) = f
+        .seller
+        .terminal(&terminal(
+            "cold",
+            json!({"prompt_tokens":2000,"completion_tokens":1000}),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let Message::Settlement { id, bill } = &settlement else {
+        unreachable!()
+    };
+    let id = id.clone();
+    let billed = bill.bill_msat;
+    // The request was admitted under the default; lower the stored cap to one
+    // msat under this bill.
+    let ledger_path = f._buyer_dir.path().to_owned();
+    let cap = billed - 1;
+    rusqlite_set_cap(&ledger_path, &id, cap);
+    let resend: Message =
+        serde_json::from_value(serde_json::to_value(&settlement).unwrap()).unwrap();
+    let sends = f.network.sends.load(Ordering::SeqCst);
+    assert!(
+        f.buyer
+            .channel("seller", settlement)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
+    let sentence = f
+        .buyer
+        .service
+        .ledger
+        .over_cap_refusal(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sentence,
+        format!(
+            "Not paid: this request's bill of {} msat is above your per-request cap of {cap} msat",
+            billed
+        )
+    );
+    assert_eq!(
+        f.buyer
+            .service
+            .ledger
+            .request_state(&id)
+            .unwrap()
+            .as_deref(),
+        Some("completed")
+    );
+    assert!(f.buyer.channel("seller", resend).await.unwrap().is_empty());
+    assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
+}
+
+/// Set the cap a stored request was admitted under.
+fn rusqlite_set_cap(directory: &std::path::Path, id: &str, cap: u64) {
+    let changed = rusqlite::Connection::open(directory.join("payments.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE requests SET cap=?1 WHERE id=?2",
+            rusqlite::params![cap as i64, id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
 }

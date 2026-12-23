@@ -954,7 +954,22 @@ impl Engine {
                 deposit_applied_msat: bill.deposit_msat.min(bill.bill_msat),
                 invoice: bill.invoice,
             })
-            .await?;
+            .await;
+        let settled = match settled {
+            Ok(settled) => settled,
+            Err(error) => {
+                if self.service.ledger.over_cap_refusal(&id)?.is_none() {
+                    return Err(error);
+                }
+                // Closed like an audit-withheld final; an uncertain deposit is
+                // retried by recovery, and the refusal keeps it unpaid.
+                crate::diagnostics::record_error(&error);
+                self.lifecycle.payer_abandoned(&id);
+                self.buyer_recover_backoff.lock_unpoisoned().remove(&id);
+                let _ = self.service.finish_metered(&id).await;
+                return Ok(None);
+            }
+        };
         self.lifecycle.payer_settled(
             &id,
             final_invoice.as_ref(),
@@ -1217,6 +1232,8 @@ impl Engine {
             self.release_buyer_admission_if_unapproved(peer, &terms.model, &terms.id, claimed);
             return Err(error);
         }
+        // The cap the ledger enforces, which a replay keeps from the first admission.
+        let cap = self.service.ledger.request_cap(&terms.id)?.unwrap_or(cap);
         let Some(invoice) = invoice else {
             self.lifecycle.payer_admitted(&terms, cap, None);
             return Ok(vec![Message::Paid { id: terms.id }]);

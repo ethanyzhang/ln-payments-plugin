@@ -23,6 +23,11 @@ pub enum ApprovalMode {
 /// sharing it).
 pub const DEFAULT_RATE_CEILING: Option<(u64, u64)> = Some((100_000_000, 250_000_000));
 
+/// The most principal one request may cost (deposit plus final), when the payer
+/// sets no `max_request_msat`. TO BE RULED (ln-payments-plugin#33): this value
+/// is a placeholder and must not ship before the ruling.
+pub const DEFAULT_REQUEST_CAP_MSAT: u64 = 15_000_000;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Policy {
     pub mode: ApprovalMode,
@@ -35,6 +40,10 @@ pub struct Policy {
     /// million tokens; unset means [`DEFAULT_RATE_CEILING`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_msat_per_million: Option<u64>,
+    /// The most one request may cost in principal; unset means
+    /// [`DEFAULT_REQUEST_CAP_MSAT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_msat: Option<u64>,
 }
 
 impl Policy {
@@ -51,7 +60,16 @@ impl Policy {
                 && self.max_output_msat_per_million != Some(0),
             "a rate ceiling must be positive"
         );
+        ensure!(
+            self.max_request_msat != Some(0),
+            "a per-request cap must be positive"
+        );
         Ok(())
+    }
+
+    /// The per-request cap in effect.
+    pub fn request_cap_msat(&self) -> u64 {
+        self.max_request_msat.unwrap_or(DEFAULT_REQUEST_CAP_MSAT)
     }
 
     /// The input and output rate ceilings in effect: the payer's own, else

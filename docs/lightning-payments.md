@@ -321,7 +321,7 @@ exceed the headroom, and the overrun is recorded after the fact, not prevented:
 
 - The day's spend can go past the daily budget. Later admissions are refused
   until the daily allowance is positive again; admitted requests still settle.
-- The request has no spending cap. The final invoice is still checked
+- The request's cap counts principal, not fees. The final invoice is still checked
   against the bill, not against what the deposit actually cost, so a deposit
   fee overrun does not by itself leave the seller unpaid.
 
@@ -587,12 +587,18 @@ small requests at those rates bill a few msat; any positive amount still owed af
 The daily budget gates **new admissions** using only recorded successful
 payments settled today, including actual fees. Pending/prepared payments do not
 reduce that allowance. Already-admitted work finishes and settles at its frozen
-prices even when other work has exhausted the daily allowance. Concurrent work
+prices, within its cap, even when other work has exhausted the daily allowance. Concurrent work
 can overshoot: this is an eventually consistent admission limit, not a hard
-wallet ceiling. There are no per-request inference spending caps or prompt
-estimates, and wallet balance is not checked before admission. Legacy
-`max_total_msat` request fields remain readable for compatibility but do not
-limit metered settlement.
+wallet ceiling. There are no prompt estimates, and wallet balance is not
+checked before admission.
+
+Each request has a cap, fixed at admission: the smallest of the daily budget,
+the plugin's `cap_msat` when set, and the policy's `max_request_msat`
+(15,000,000 msat when unset). An admission whose deposit is above it is refused
+before payment. A settlement whose deposit plus final (after the minimum-payment
+rounding; routing fees are not counted) is above it is not paid: the refusal is
+recorded, the request closes, and no resent bill is paid. The seller sees an
+unpaid final.
 
 Each wallet payment still gets routing-fee headroom of
 `max(3000 msat, 1% of the amount)` (`pricing::fee_allowance_msat`). This is not
@@ -672,7 +678,7 @@ mesh-llm wallet policy --mode free-only
 does not enable spending. Automatic policy retains free providers as candidates;
 it neither requires nor guarantees a paid provider. New admissions stop when
 recorded spending today reaches the daily budget; existing admissions still
-settle. There are no per-request spending caps or extra setup calls. Seller
+settle within their per-request cap, which needs no extra setup call. Seller
 pricing is independent.
 
 Automatic policy also has a per-token rate ceiling, by default 100,000,000 msat per
@@ -1027,8 +1033,8 @@ seller gives one, `cache_discount_percent`. These are the public terms that
 this is where a plugin on the node reads what the selected seller charges. A
 `buy_prices` entry for the model, when configured, bounds these rates before
 the terms are accepted; otherwise only the spending policy's budget does.
-Terms acceptance is `payer_asserted` (amount retains the legacy local
-`max_total_msat` metadata; it is not an enforced request spending cap);
+Terms acceptance is `payer_asserted` (amount is the
+request's cap);
 invoice issuance is `provider_asserted` as observed by the payer, not
 independently verified issuance. Settlement is `wallet_reported`, amount
 excluding fees (the fee is in `fee_msat`). Final accounting is

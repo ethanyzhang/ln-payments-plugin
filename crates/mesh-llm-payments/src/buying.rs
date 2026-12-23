@@ -27,8 +27,8 @@ fn payee_key(id: &str) -> String {
 
 impl PaymentService {
     /// Durably approve against policy and recorded spending today. Pin the
-    /// admission so every later payment is checked against the seller's terms,
-    /// without rechecking the daily allowance or imposing a per-request cap.
+    /// admission so every later payment is checked against the seller's terms
+    /// and the request's cap, without rechecking the daily allowance.
     pub async fn accept_admission(&self, request: AcceptAdmissionRequest) -> Result<()> {
         let AcceptAdmissionRequest {
             terms,
@@ -113,8 +113,25 @@ impl PaymentService {
             deposit_applied_msat == admission.deposit_msat.min(bill),
             "invalid deposit application"
         );
+        if let Some(sentence) = self.ledger.over_cap_refusal(&request_id)? {
+            anyhow::bail!(sentence);
+        }
         // Exact remainder; every positive sub-sat remainder is raised to 1 sat.
         let remaining = final_invoice_msat(bill, deposit_applied_msat, admission.min_payment_msat);
+        // What the request costs in all: the deposit (paid in full) and the
+        // remainder after the minimum-payment rounding.
+        let cap = self
+            .ledger
+            .request_cap(&request_id)?
+            .context("unknown metered admission")?;
+        let principal = admission.deposit_msat.checked_add(remaining);
+        if principal.is_none_or(|total| total > cap) {
+            let sentence = format!(
+                "Not paid: this request's bill of {bill} msat is above your per-request cap of {cap} msat"
+            );
+            self.ledger.refuse_over_cap(&request_id, &sentence)?;
+            anyhow::bail!(sentence);
+        }
         if let Some(invoice) = &invoice {
             ensure!(remaining > 0, "final invoice for a covered bill");
             ensure!(

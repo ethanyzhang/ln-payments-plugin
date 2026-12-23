@@ -58,8 +58,8 @@ impl PaymentIntent {
         }
     }
 
-    /// Rate caps only. `max_total_msat` is a legacy terms field, not a
-    /// per-request spending cap: the daily budget alone gates new admissions.
+    /// Rate caps only. The per-request cap on `max_total_msat` is enforced by
+    /// the ledger at admission and settlement, not here.
     pub fn permits(&self, price: &Pricing) -> bool {
         if self.validate().is_err() || price.validate().is_err() {
             return false;

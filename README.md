@@ -68,7 +68,11 @@ mesh-llm plugins call pay-lightning control --input \
 ```
 
 The default policy is `free_only`: a fresh install does not authorize spending.
-The daily budget is not a per-request limit.
+The daily budget is not a per-request limit. The per-request cap is:
+`max_request_msat` in the policy, 15,000,000 msat (15,000 sat) when unset. A
+request's cap is the smaller of that and the daily budget at admission; it
+counts the deposit plus the final (routing fees are not counted). A deposit or
+final above it is not paid.
 
 In `automatic` mode the payer also has a rate ceiling: it pays a seller only
 when its rates are at most 100,000,000 msat per million input tokens and 250,000,000
