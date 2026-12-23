@@ -5643,3 +5643,74 @@ async fn a_bill_over_the_per_request_cap_closes_the_request_unpaid() {
     assert!(f.buyer.channel("seller", resend).await.unwrap().is_empty());
     assert_eq!(f.network.sends.load(Ordering::SeqCst), sends);
 }
+
+fn cap_each_request(f: &Fixture, max_request_msat: u64) {
+    f.buyer
+        .service
+        .ledger
+        .set_policy(&Policy {
+            mode: ApprovalMode::Automatic,
+            daily_budget_msat: Some(100_000),
+            max_request_msat: Some(max_request_msat),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+/// A bill held for a receipt audit and released by a late `passed` verdict is
+/// still not paid above the cap.
+#[tokio::test]
+async fn a_late_audit_pass_does_not_pay_a_bill_over_the_cap() {
+    let f = Fixture::new();
+    cap_each_request(&f, 1_000);
+    let (id, paid) = run_audited_turn(&f, "late", "aid-late", Some("passed"), true).await;
+    assert!(!paid);
+    assert!(
+        f.buyer
+            .service
+            .ledger
+            .over_cap_refusal(&id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        f.network.sends.load(Ordering::SeqCst),
+        1,
+        "the deposit alone"
+    );
+}
+
+/// A replayed admission publishes the cap it was first admitted under.
+#[tokio::test]
+async fn a_replayed_admission_publishes_the_original_cap() {
+    let f = Fixture::new();
+    let mut events = f.buyer.lifecycle.capture();
+    cap_each_request(&f, 50_000);
+    let admission = f
+        .seller
+        .channel("buyer", Message::Quote)
+        .await
+        .unwrap()
+        .remove(0);
+    let replay: Message =
+        serde_json::from_value(serde_json::to_value(&admission).unwrap()).unwrap();
+    f.buyer.channel("seller", admission).await.unwrap();
+    cap_each_request(&f, 90_000);
+    let paid = f.buyer.channel("seller", replay).await.unwrap().remove(0);
+    for reply in f.seller.channel("buyer", paid).await.unwrap() {
+        f.buyer.channel("seller", reply).await.unwrap();
+    }
+    f.buyer
+        .buyer_wait(
+            "seller",
+            "model",
+            Some("buyer-exchange"),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let terms = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|event| event.phase == "terms_accepted")
+        .expect("terms were published");
+    assert_eq!(terms.amount_msat, 50_000);
+}

@@ -1475,31 +1475,42 @@ async fn an_uncertain_deposit_keeps_a_refused_request_open_and_unpaid() -> Resul
     Ok(())
 }
 
-/// A payable bill and an over-cap one arriving together: one wins inside the
-/// ledger, so the request is never both refused and pinned.
-#[tokio::test]
+/// A payable bill and an over-cap one arriving together on two threads: one
+/// wins inside the ledger, so the request is never both refused and pinned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_and_a_payable_settlement_exclude_each_other() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (wallet, service) = open(dir.path());
-    capped(&service, 1_100, 0).await?;
-    let at = settlement(
-        "r",
-        Some((100, 10)),
-        Some(1_100),
-        0,
-        Some(invoice(21, 1_100)),
-    );
-    let over = settlement(
-        "r",
-        Some((200, 0)),
-        Some(2_000),
-        0,
-        Some(invoice(22, 2_000)),
-    );
-    let (paid, refused) = tokio::join!(service.settle_final(at), service.settle_final(over));
-    assert!(refused.is_err());
-    let pinned = paid.is_ok();
-    assert_eq!(pinned, service.ledger.over_cap_refusal("r")?.is_none());
-    assert_eq!(wallet.calls.load(Ordering::SeqCst), usize::from(pinned));
+    for _ in 0..20 {
+        let dir = tempfile::tempdir()?;
+        let (wallet, service) = open(dir.path());
+        capped(&service, 1_100, 0).await?;
+        let service = Arc::new(service);
+        let start = Arc::new(tokio::sync::Barrier::new(2));
+        let settle = |request: SettleFinalRequest| {
+            let (service, start) = (service.clone(), start.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                service.settle_final(request).await
+            })
+        };
+        let at = settlement(
+            "r",
+            Some((100, 10)),
+            Some(1_100),
+            0,
+            Some(invoice(21, 1_100)),
+        );
+        let over = settlement(
+            "r",
+            Some((200, 0)),
+            Some(2_000),
+            0,
+            Some(invoice(22, 2_000)),
+        );
+        let (paid, refused) = tokio::join!(settle(at), settle(over));
+        assert!(refused?.is_err());
+        let pinned = paid?.is_ok();
+        assert_eq!(pinned, service.ledger.over_cap_refusal("r")?.is_none());
+        assert_eq!(wallet.calls.load(Ordering::SeqCst), usize::from(pinned));
+    }
     Ok(())
 }
