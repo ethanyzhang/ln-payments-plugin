@@ -349,7 +349,10 @@ mod tests {
     #[async_trait]
     impl WalletProvider for FakeProvider {
         async fn balance(&self) -> Result<Balance> {
-            Ok(Balance { spendable_msat: 42 })
+            Ok(Balance {
+                spendable_msat: 42,
+                max_sendable_msat: None,
+            })
         }
         async fn transactions(&self, _limit: usize) -> Result<Vec<Transaction>> {
             Ok(Vec::new())

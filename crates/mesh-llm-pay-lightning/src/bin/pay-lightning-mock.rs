@@ -52,6 +52,7 @@ impl WalletProvider for Offline {
     async fn balance(&self) -> Result<Balance> {
         Ok(Balance {
             spendable_msat: 1_000_000_000,
+            max_sendable_msat: None,
         })
     }
     async fn transactions(&self, _: usize) -> Result<Vec<Transaction>> {

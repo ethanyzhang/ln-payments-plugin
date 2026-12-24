@@ -32,7 +32,14 @@ impl From<anyhow::Error> for PayError {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Balance {
+    /// What the provider expects a payment to most recipients can send: an
+    /// estimate that may read 0 while the wallet holds funds, so 0 does not
+    /// prove it cannot pay.
     pub spendable_msat: u64,
+    /// A hard upper bound on one payment, at least `spendable_msat`, reachable
+    /// only for some recipients. Absent when the provider does not report one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sendable_msat: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -219,6 +226,31 @@ pub trait WalletProvider: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_balance_without_the_upper_bound_keeps_its_old_shape() {
+        let old = serde_json::json!({"spendable_msat": 0});
+        let balance: super::Balance = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(balance.max_sendable_msat, None);
+        assert_eq!(serde_json::to_value(&balance).unwrap(), old);
+    }
+
+    #[test]
+    fn a_reader_of_the_old_shape_takes_the_new_one() {
+        /// `Balance` as released before the upper bound.
+        #[derive(serde::Deserialize)]
+        struct Released {
+            spendable_msat: u64,
+        }
+        let new = serde_json::to_value(super::Balance {
+            spendable_msat: 1,
+            max_sendable_msat: Some(2),
+        })
+        .unwrap();
+        assert_eq!(new["max_sendable_msat"], 2);
+        let released: Released = serde_json::from_value(new).unwrap();
+        assert_eq!(released.spendable_msat, 1);
+    }
+
     use super::*;
 
     /// A wallet plugin built before `preimage` existed still decodes, and a

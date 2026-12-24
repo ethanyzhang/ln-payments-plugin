@@ -106,6 +106,7 @@ impl WalletProvider for MockWallet {
     async fn balance(&self) -> Result<Balance> {
         Ok(Balance {
             spendable_msat: 100_000,
+            max_sendable_msat: None,
         })
     }
     async fn transactions(&self, _: usize) -> Result<Vec<Transaction>> {

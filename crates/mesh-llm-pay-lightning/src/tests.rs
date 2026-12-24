@@ -62,6 +62,7 @@ impl WalletProvider for Wallet {
         self.0.balances.fetch_add(1, Ordering::SeqCst);
         Ok(Balance {
             spendable_msat: 1_000_000,
+            max_sendable_msat: None,
         })
     }
     async fn transactions(&self, _: usize) -> Result<Vec<Transaction>> {
