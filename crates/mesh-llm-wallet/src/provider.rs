@@ -32,12 +32,13 @@ impl From<anyhow::Error> for PayError {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Balance {
-    /// What the provider expects a payment to most recipients can send: an
-    /// estimate that may read 0 while the wallet holds funds, so 0 does not
-    /// prove it cannot pay.
+    /// What the provider expects a Lightning payment to most recipients can
+    /// send: an estimate that may read 0 while the wallet holds funds, so 0
+    /// does not prove it cannot pay. Says nothing about on-chain funds.
     pub spendable_msat: u64,
-    /// A hard upper bound on one payment, at least `spendable_msat`, reachable
-    /// only for some recipients. Absent when the provider does not report one.
+    /// A hard upper bound on one Lightning payment, at least `spendable_msat`;
+    /// no payment is promised to reach it. Absent when the provider does not
+    /// report one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sendable_msat: Option<u64>,
 }
@@ -247,6 +248,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(new["max_sendable_msat"], 2);
+        let current: super::Balance = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(current.max_sendable_msat, Some(2));
         let released: Released = serde_json::from_value(new).unwrap();
         assert_eq!(released.spendable_msat, 1);
     }
